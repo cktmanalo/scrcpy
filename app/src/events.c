@@ -93,3 +93,10 @@ sc_set_windows_ctrl_c_handler(void) {
     }
 }
 #endif // _WIN32
+
+void
+sc_main_thread_restart(void) {
+    sc_mutex_lock(&mutex);
+    stopped = false;
+    sc_mutex_unlock(&mutex);
+}
