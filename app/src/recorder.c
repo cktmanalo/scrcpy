@@ -839,6 +839,7 @@ bool
 sc_recorder_start(struct sc_recorder *recorder) {
     bool ok = sc_recorder_open_output_file(recorder);
     if (!ok) {
+        LOGE("Recording failed to %s", recorder->filename);
         return false;
     }
 
