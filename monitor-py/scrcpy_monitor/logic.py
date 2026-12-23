@@ -3,6 +3,7 @@ import math
 import os
 import re
 import shutil
+import time
 from datetime import datetime, timezone
 
 DEFAULT_SCAN_PORTS = (5555, 5037)
@@ -24,6 +25,20 @@ def parse_adb_devices(output):
         if match:
             devices[match.group(1)] = match.group(2)
     return devices
+
+
+def adb_devices_error(output):
+    if re.search(r'^List of devices attached', output or '', re.MULTILINE):
+        return ''
+    return ' '.join((output or '').split()) or 'no answer from adb'
+
+
+def connect_delay(failures, seen, source):
+    if seen and failures <= 20:
+        return 15
+    if seen or source != 'remembered':
+        return 60
+    return min(600, 60 * 2 ** min(max(0, failures - 1), 10))
 
 
 def parse_mdns_services(output):
@@ -342,6 +357,39 @@ def find_update(release, current_version, built, system, machine):
 def format_elapsed(seconds):
     seconds = max(0, int(seconds))
     return f'{seconds // 3600:02d}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}'
+
+
+class RecordClock:
+    def __init__(self, now=time.monotonic):
+        self._now = now
+        self._state = (0.0, None, None)
+
+    @property
+    def started(self):
+        return self._state[1] is not None
+
+    def start(self):
+        base, started, _ = self._state
+        if started is None:
+            self._state = (base, self._now(), None)
+
+    def stop(self):
+        base, started, stopped = self._state
+        if started is not None and stopped is None:
+            self._state = (base, started, self._now())
+
+    def commit(self):
+        self._state = (self.elapsed(), None, None)
+
+    def discard(self):
+        self._state = (self._state[0], None, None)
+
+    def elapsed(self):
+        base, started, stopped = self._state
+        if started is None:
+            return base
+        return base + (self._now() if stopped is None else stopped) - started
+
 
 def format_seconds(value):
     text = f'{value:.3f}'.rstrip('0').rstrip('.')

@@ -39,6 +39,8 @@ class Session:
         self.booted_at = None
         self.next_connect = now
         self.connector = None
+        self.connector_started = 0.0
+        self.drop_since = None
         self.user_closed = False
         self.disconnected = False
         self.missing_since = None
@@ -60,6 +62,7 @@ class Session:
         self.next_display_attempt = now
         self.recording = False
         self.recording_started_at = None
+        self.record_clock = logic.RecordClock()
         self.recording_base = None
         self.parts = []
         self.recorder = None
@@ -80,13 +83,26 @@ class Session:
 
 
 class SessionView:
-    __slots__ = ('serial', 'title', 'connection', 'status', 'recording_text', 'recording', 'user_closed',
+    __slots__ = ('serial', 'title', 'connection', 'status', 'recording_label', 'recording', 'user_closed',
                  'disconnected', 'standby', 'last_state', 'moved_to', 'stopping', 'window_shown', 'pid',
-                 'logs_text', 'logging', 'log_path')
+                 'logs_label', 'logging', 'log_path')
 
     def __init__(self, **values):
         for key, value in values.items():
             setattr(self, key, value)
+
+    @staticmethod
+    def _text(label):
+        prefix, elapsed, suffix = label
+        return prefix + (logic.format_elapsed(elapsed()) if elapsed else '') + suffix
+
+    @property
+    def recording_text(self):
+        return self._text(self.recording_label)
+
+    @property
+    def logs_text(self):
+        return self._text(self.logs_label)
 
 
 class Snapshot:
@@ -291,6 +307,10 @@ class Engine:
         self.discovery = None
         self.next_discovery = datetime.now()
         self.discovery_retry = {}
+        self.connect_attempts = {}
+        self.wifi_seen = set()
+        self.last_devices = {}
+        self.adb_failed_since = None
         self.discovery_status = 'Wi-Fi scan: waiting'
         self.probe = None
         self.probe_requested = True
@@ -424,10 +444,62 @@ class Engine:
         self.ui_events.put(('confirm', text, action))
 
     def adb(self, args, timeout=10):
-        return run_hidden([self.tools.adb] + list(args), timeout)
+        return run_hidden([self.tools.adb] + list(args), timeout, on_wait=self.while_waiting)
+
+    def while_waiting(self):
+        if threading.current_thread() is self.thread:
+            self.update_part_starts()
+
+    def list_devices(self):
+        output = run_hidden([self.tools.adb, 'devices'], 10, include_stderr=True, on_wait=self.while_waiting)
+        return logic.parse_adb_devices(output), logic.adb_devices_error(output)
 
     def get_devices(self):
-        return logic.parse_adb_devices(self.adb(['devices']))
+        return self.list_devices()[0]
+
+    def hold_dropped(self, session, now):
+        if (session.last_state != 'device' or session.disconnected or session.user_closed or session.powering_off
+                or session.restarting_at):
+            return False
+        if not session.window_shown or not session.display or session.display.exited:
+            return False
+        if session.recording and (not session.recorder or session.recorder.exited):
+            return False
+        return not session.drop_since or _seconds(now - session.drop_since) < 30
+
+    def get_monitored_devices(self):
+        now = datetime.now()
+        devices, error = self.list_devices()
+        if error:
+            if not self.adb_failed_since:
+                self.adb_failed_since = now
+                log(f'adb devices failed ({error}); keeping the last device list and retrying.')
+            return self.last_devices if _seconds(now - self.adb_failed_since) < 30 else {}
+        if self.adb_failed_since:
+            log(f'adb devices works again after {_seconds(now - self.adb_failed_since):.0f}s.')
+            self.adb_failed_since = None
+        for address, state in devices.items():
+            if state != 'device' or address in self.wifi_seen or not re.match(r'^[^\s:]+:\d+$', address):
+                continue
+            self.wifi_seen.add(address)
+            if address in self.known_wifi[:-1]:
+                self.known_wifi.remove(address)
+                self.known_wifi.append(address)
+                self.save_known_wifi()
+        for session in list(self.sessions.values()):
+            if session.serial in devices:
+                if session.drop_since and devices[session.serial] == 'device':
+                    log(f'[{session.serial}] Listed by adb again after {_seconds(now - session.drop_since):.0f}s.')
+                    session.drop_since = None
+                continue
+            if not self.hold_dropped(session, now):
+                continue
+            if not session.drop_since:
+                session.drop_since = now
+                log(f'[{session.serial}] Not listed by adb while its window is open; reconnecting.')
+            devices[session.serial] = 'device'
+        self.last_devices = devices
+        return devices
 
     def get_prop(self, serial, name):
         return self.adb(['-s', serial, 'shell', 'getprop', name], 5).strip()
@@ -725,6 +797,7 @@ class Engine:
             return
         session.recording = True
         session.recording_started_at = datetime.now()
+        session.record_clock = logic.RecordClock()
         session.recording_base = None
         session.parts = []
         session.recorder_failures = 0
@@ -773,17 +846,22 @@ class Engine:
         session.parts.append(part)
         if session.combine_member:
             session.part_starts[part] = session.recorder_started_at
-            session.part_start_pending = True
+        session.part_start_pending = True
 
     def update_part_starts(self):
-        for session in [s for s in self.sessions.values() if s.part_start_pending]:
-            part = session.recorder_part
-            if not session.combine_member or not part or part not in session.part_starts:
-                session.part_start_pending = False
+        for session in [s for s in list(self.sessions.values()) if s.recorder]:
+            if not session.part_start_pending:
+                if session.recorder.exited:
+                    session.record_clock.stop()
                 continue
+            part = session.recorder_part
             try:
                 if Path(part).stat().st_size > 0:
-                    session.part_starts[part] = datetime.now()
+                    if part in session.part_starts:
+                        session.part_starts[part] = datetime.now()
+                    session.record_clock.start()
+                    if session.combine_member:
+                        session.combine_member['group']['clock'].start()
                     session.part_start_pending = False
             except FileNotFoundError:
                 pass
@@ -813,6 +891,8 @@ class Engine:
             Path(session.recorder_part).unlink()
         except OSError:
             pass
+        session.record_clock.discard()
+        session.part_start_pending = False
 
     def update_recorder(self, session, devices, ready):
         now = datetime.now()
@@ -829,6 +909,9 @@ class Engine:
             exit_code = recorder.returncode if recorder.exited else -1
             ran = _seconds(now - session.recorder_started_at)
             session.recorder = None
+            if not stalled and not encoder_failed:
+                session.record_clock.commit()
+                session.part_start_pending = False
             if stalled:
                 self.remove_recorder_part(session)
                 session.recorder_failures += 1
@@ -1101,7 +1184,8 @@ class Engine:
                  'start': (part_starts or {}).get(part)} for part in parts]
 
     def start_combined_recording(self, serials):
-        group = {'requested_at': datetime.now(), 'members': [], 'finished': False, 'area': self.last_arrange_area}
+        group = {'requested_at': datetime.now(), 'members': [], 'finished': False, 'area': self.last_arrange_area,
+                 'clock': logic.RecordClock()}
         started = []
         candidates = [self.sessions[s] for s in serials if s in self.sessions]
         for session in sorted(candidates, key=lambda s: s.title.lower()):
@@ -1161,7 +1245,6 @@ class Engine:
             if session.recording and not session.combine_member and not member['group']['finished']:
                 session.combine_member = member
                 session.part_starts = {}
-                session.part_start_pending = False
             else:
                 self.complete_combine_member(member, [])
 
@@ -1467,6 +1550,8 @@ class Engine:
             self.connects.remove(job)
             log(f'adb connect {job.address}: {output}')
             connected = logic.is_connected_output(output)
+            failures = 0 if connected else self.connect_attempts.get(job.address, (0, 0))[1] + 1
+            self.connect_attempts[job.address] = (time.monotonic(), failures)
             if connected and not job.manual and not output.startswith('already'):
                 usb = [s for s, state in devices.items() if state == 'device' and connection_type(s) == 'USB'
                        and s not in self.moved_usb
@@ -1523,6 +1608,10 @@ class Engine:
                 for address in found:
                     self.scan_found.add(address)
                     self.connect_found(address, 'port scan', devices, now)
+        recent = {address: index for index, address in enumerate(self.known_wifi)}
+        for address in sorted(recent, key=lambda a: (a not in self.wifi_seen,
+                                                     self.connect_attempts.get(a, (float('-inf'), 0))[0], -recent[a])):
+            self.connect_found(address, 'remembered', devices, now)
         if self.discovery or self.probe:
             return
         if self.scanning:
@@ -1534,8 +1623,6 @@ class Engine:
             return
         self.next_discovery = now + timedelta(seconds=15)
         self.scan_found.clear()
-        for address in list(self.known_wifi):
-            self.connect_found(address, 'remembered', devices, now)
         try:
             self.discovery = BackgroundCommand([self.tools.adb, 'mdns', 'services'])
         except OSError as error:
@@ -1561,7 +1648,15 @@ class Engine:
             return
         if address in self.discovery_retry and now < self.discovery_retry[address]:
             return
-        self.discovery_retry[address] = now + timedelta(seconds=60)
+        if any(job.address == address for job in self.connects):
+            return
+        attempted, failures = self.connect_attempts.get(address, (None, 0))
+        if attempted is not None and time.monotonic() - attempted < logic.connect_delay(
+                failures, address in self.wifi_seen, source):
+            return
+        if source == 'remembered' and sum(not job.manual for job in self.connects) >= 4:
+            return
+        self.connect_attempts[address] = (time.monotonic(), failures)
         if state:
             log(f'Wi-Fi device {address} is offline ({source}); reconnecting.')
             self.adb(['disconnect', address], 5)
@@ -1652,6 +1747,7 @@ class Engine:
         if self.discovery_disabled() or self.discovery or self.probe:
             return
         self.discovery_retry.clear()
+        self.connect_attempts.clear()
         self.next_discovery = datetime.now()
         self.probe_requested = True
         self.discovery_status = 'Scanning for devices...'
@@ -1666,7 +1762,7 @@ class Engine:
         self.update_labels()
         self.update_combine_handovers()
         now = datetime.now()
-        devices = self.get_devices()
+        devices = self.get_monitored_devices()
         self.removed_serials.clear()
         self.update_connects(devices)
         self.update_known_wifi(devices)
@@ -1707,14 +1803,15 @@ class Engine:
                     session.restarting_at = None
                     session.powering_off = False
                 session.last_state = state
+            lost_at = session.drop_since or now
             if state == 'device':
                 session.missing_since = None
             elif not session.missing_since:
-                session.missing_since = now
+                session.missing_since = lost_at
             if state not in ('missing', 'offline'):
                 session.gone_since = None
             elif not session.gone_since:
-                session.gone_since = now
+                session.gone_since = lost_at
             if state != 'device':
                 session.booted_at = None
             if serial in self.standby:
@@ -1733,10 +1830,18 @@ class Engine:
                 if session.name:
                     self.notify(f'{session.title} {reason} and was removed from the list.')
                 continue
+            if (session.connector and session.connector.poll() is None
+                    and time.monotonic() - session.connector_started >= 20):
+                log(f'[{serial}] adb connect did not finish within 20s; retrying.')
+                kill_process(session.connector)
+                try:
+                    session.connector.wait(1)
+                except subprocess.TimeoutExpired:
+                    pass
             if session.connector and session.connector.poll() is not None:
                 session.connector = None
                 session.next_connect = now + timedelta(seconds=5)
-            if (state != 'device' and not session.connector and re.match(r'^[^\s:]+:\d+$', serial)
+            if ((state != 'device' or session.drop_since) and not session.connector and re.match(r'^[^\s:]+:\d+$', serial)
                     and now >= session.next_connect):
                 if state == 'offline':
                     self.adb(['disconnect', serial], 5)
@@ -1744,6 +1849,7 @@ class Engine:
                     session.connector = subprocess.Popen(
                         [self.tools.adb, 'connect', serial], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL, **hidden_kwargs())
+                    session.connector_started = time.monotonic()
                 except OSError as error:
                     log(f'adb connect {serial} failed: {error}')
             if serial in self.standby:
@@ -1801,6 +1907,7 @@ class Engine:
                 session.moved_to = None
                 session.gone_since = None
                 session.missing_since = None
+                session.drop_since = None
                 session.restarting_at = None
                 session.powering_off = False
                 session.next_connect = datetime.now()
@@ -2370,15 +2477,15 @@ class Engine:
                 session.log_capture = None
         self.complete_device_logs(captures)
 
-    def logs_text(self, session):
+    def logs_label(self, session):
         capture = session.log_capture
         if not capture:
-            return ''
-        text = (f'Logging {logic.format_elapsed(_seconds(datetime.now() - capture.started_at))} - '
-                f'{logic.format_bytes(capture.size)}')
+            return '', None, ''
+        started = capture.started_at
+        suffix = f' - {logic.format_bytes(capture.size)}'
         if capture.state != 'Logging':
-            text += ' (waiting for device)'
-        return text
+            suffix += ' (waiting for device)'
+        return 'Logging ', lambda: _seconds(datetime.now() - started), suffix
 
     def stop_monitor(self):
         if self.exiting:
@@ -2432,34 +2539,36 @@ class Engine:
             return 'Allow USB debugging on device'
         if session.last_state != 'device':
             return f'Waiting for device ({session.last_state or "missing"})'
+        if session.drop_since:
+            return 'Reconnecting...'
         if session.display:
             return 'Mirroring' if session.window_shown else 'Waiting for video'
         return 'Opening window'
 
-    def recording_text(self, session):
+    def recording_label(self, session):
         if not session.recording:
-            return 'Saving...' if session.stopping else ''
-        text = 'REC ' + logic.format_elapsed(_seconds(datetime.now() - session.recording_started_at))
+            return 'Saving...' if session.stopping else '', None, ''
+        suffix = ''
         if session.stopping:
-            text += ' (saving previous)'
+            suffix = ' (saving previous)'
         elif not session.recorder:
-            text += ' (waiting for device)'
+            suffix = ' (waiting for device)'
         elif len(session.parts) > 1:
-            text += f' (part {len(session.parts)})'
+            suffix = f' (part {len(session.parts)})'
         if session.combine_member:
-            text = 'REC combined ' + text[4:]
-        return text
+            return 'REC combined ', session.combine_member['group']['clock'].elapsed, suffix
+        return 'REC ', session.record_clock.elapsed, suffix
 
     def publish(self):
         views = []
         for session in list(self.sessions.values()):
             views.append(SessionView(
                 serial=session.serial, title=session.title, connection=session.connection,
-                status=self.session_status(session), recording_text=self.recording_text(session),
+                status=self.session_status(session), recording_label=self.recording_label(session),
                 recording=session.recording, user_closed=session.user_closed, disconnected=session.disconnected,
                 standby=session.serial in self.standby, last_state=session.last_state, moved_to=session.moved_to,
                 stopping=session.stopping, window_shown=bool(session.display and session.window_shown),
-                pid=session.display.pid if session.display else 0, logs_text=self.logs_text(session),
+                pid=session.display.pid if session.display else 0, logs_label=self.logs_label(session),
                 logging=bool(session.log_capture),
                 log_path=session.log_capture.path if session.log_capture else ''))
         known = [self.app_versions[s.serial] for s in self.sessions.values()

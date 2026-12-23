@@ -929,10 +929,10 @@ class ScreenRecorder(QObject):
         self.process = None
         self.part = None
         self.part_log = None
-        self.part_started = None
         self.parts = []
         self.base = None
-        self.elapsed = 0.0
+        self.clock = logic.RecordClock()
+        self.bytes = 0
         self.done_bytes = 0
         self.failures = deque()
         self.follow = None
@@ -1084,16 +1084,13 @@ class ScreenRecorder(QObject):
                                             stdout=subprocess.DEVNULL, stderr=handle, **hidden_kwargs())
         self.part = part
         self.part_log = part_log
-        self.part_started = time.monotonic()
         self.parts.append(part)
 
-    def stop_part(self):
+    def stop_part(self, failed=False):
         process, self.process = self.process, None
         if not process:
             return
-        if self.part_started:
-            self.elapsed += time.monotonic() - self.part_started
-            self.part_started = None
+        self.clock.stop()
         try:
             if process.poll() is None:
                 process.stdin.write(b'q')
@@ -1113,7 +1110,13 @@ class ScreenRecorder(QObject):
             process.stdin.close()
         except (OSError, ValueError):
             pass
-        self.done_bytes += _size(self.part)
+        size = _size(self.part)
+        if failed and not size:
+            self.clock.discard()
+        else:
+            self.clock.commit()
+        self.done_bytes += size
+        self.bytes = self.done_bytes
 
     def log_tail(self):
         try:
@@ -1126,7 +1129,7 @@ class ScreenRecorder(QObject):
         code = self.process.returncode
         tail = self.log_tail()
         log(f'The screen recorder stopped unexpectedly (exit code {code}): {tail}')
-        self.stop_part()
+        self.stop_part(failed=True)
         now = time.monotonic()
         self.failures.append(now)
         while self.failures and now - self.failures[0] > 30:
@@ -1193,13 +1196,15 @@ class ScreenRecorder(QObject):
             elif self.follow and now >= self.next_follow:
                 self.next_follow = now + 0.2
                 self.update_follow(now)
-        if self.recording and self.frame and now >= self.next_status:
+        if not self.recording:
+            return
+        if self.process and not self.clock.started and os.path.exists(self.part):
+            self.clock.start()
+        if now >= self.next_status:
             self.next_status = now + 0.5
-            elapsed = self.elapsed + (now - self.part_started if self.part_started else 0)
-            total = self.done_bytes + (_size(self.part) if self.process else 0)
-            seconds = int(elapsed)
-            self.frame.set_status(f'{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}',
-                                  logic.format_bytes(total))
+            self.bytes = self.done_bytes + (_size(self.part) if self.process else 0)
+        if self.frame:
+            self.frame.set_status(logic.format_elapsed(self.clock.elapsed()), logic.format_bytes(self.bytes))
 
     def start_recording(self):
         if not self.frame or self.recording:
@@ -1209,7 +1214,8 @@ class ScreenRecorder(QObject):
         self.base = logic.screen_capture_base(str(self.folder()), datetime.now(), os.path.exists)
         self.parts = []
         self.failures.clear()
-        self.elapsed = 0.0
+        self.clock = logic.RecordClock()
+        self.bytes = 0
         self.done_bytes = 0
         for old in self.paths.logs.glob('screen-record-part*.log') if self.paths.logs.is_dir() else []:
             try:

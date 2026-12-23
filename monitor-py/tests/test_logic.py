@@ -3,7 +3,9 @@ import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -55,6 +57,131 @@ class ParseAdbDevicesTest(unittest.TestCase):
                   'adb-R58M-abc\t_adb-tls-connect._tcp\t192.168.68.50:37000\n'
                   'adb-R58M-abc\t_adb._tcp.\t192.168.68.50:5555\n')
         self.assertEqual(logic.parse_mdns_services(output), [('adb-R58M-abc', '192.168.68.50:5555')])
+
+
+class FakeProcess:
+    pid = 1
+
+    def __init__(self, exited=False):
+        self.exited = exited
+
+
+class ConnectionRetryTest(unittest.TestCase):
+    ADDRESS = '192.168.1.5:5555'
+
+    def setUp(self):
+        from scrcpy_monitor import engine
+        self.module = engine
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        folder = Path(self.folder.name)
+        paths = SimpleNamespace(known_wifi=folder / 'wifi.json', scan_ports=folder / 'ports.json', logs=folder)
+        self.engine = engine.Engine(engine.Options(record_dir=folder, device_log_dir=folder), paths,
+                                    SimpleNamespace(adb='adb', scrcpy='', ffmpeg='', ffprobe='', env=None))
+        self.output = 'List of devices attached\n'
+        for name, fake in (('log', lambda text: None), ('run_hidden', lambda *args, **kwargs: self.output)):
+            patcher = mock.patch.object(engine, name, fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def mirrored(self, **values):
+        session = self.module.Session(self.ADDRESS, 27200, None, None, False)
+        session.last_state = 'device'
+        session.display = FakeProcess()
+        session.window_shown = True
+        for key, value in values.items():
+            setattr(session, key, value)
+        self.engine.sessions[self.ADDRESS] = session
+        return session
+
+    def test_failed_adb_keeps_last_devices_for_30_seconds(self):
+        self.output += self.ADDRESS + '\tdevice\n'
+        self.assertEqual({self.ADDRESS: 'device'}, self.engine.get_monitored_devices())
+        self.output = 'error: cannot connect to daemon'
+        self.assertEqual({self.ADDRESS: 'device'}, self.engine.get_monitored_devices())
+        self.engine.adb_failed_since -= timedelta(seconds=31)
+        self.assertEqual({}, self.engine.get_monitored_devices())
+
+    def test_dropped_device_is_held_only_while_its_window_is_open(self):
+        session = self.mirrored()
+        self.assertEqual({self.ADDRESS: 'device'}, self.engine.get_monitored_devices())
+        session.drop_since -= timedelta(seconds=31)
+        self.assertEqual({}, self.engine.get_monitored_devices())
+        self.output += self.ADDRESS + '\tdevice\n'
+        self.engine.get_monitored_devices()
+        self.assertIsNone(session.drop_since)
+
+    def test_real_loss_is_not_held(self):
+        for values in ({'display': FakeProcess(True)}, {'recording': True, 'recorder': FakeProcess(True)},
+                       {'disconnected': True}, {'powering_off': True}, {'last_state': 'missing'}):
+            with self.subTest(values):
+                self.mirrored(**values)
+                self.assertEqual({}, self.engine.get_monitored_devices())
+
+    def test_reconnect_after_disconnect_during_hold_starts_fresh(self):
+        old = datetime.now() - timedelta(seconds=40)
+        session = self.mirrored(disconnected=True, user_closed=True, drop_since=old, gone_since=old, missing_since=old)
+        with mock.patch.object(self.engine, 'request_tick', lambda: None):
+            self.engine.open_window([self.ADDRESS])
+        self.assertEqual((None, None, None), (session.drop_since, session.gone_since, session.missing_since))
+
+    def test_remembered_connects_are_capped_and_live_ones_are_not(self):
+        def connect(address, manual):
+            self.engine.connects.append(SimpleNamespace(address=address, manual=manual))
+        now = datetime.now()
+        with mock.patch.object(self.engine, 'start_connect', connect):
+            for host in range(10):
+                self.engine.connect_found(f'10.0.0.{host}:5555', 'remembered', {}, now)
+            self.assertEqual(4, len(self.engine.connects))
+            self.engine.connect_found('10.0.0.9:5555', 'port scan', {}, now)
+            self.assertEqual('10.0.0.9:5555', self.engine.connects[-1].address)
+
+    def test_connect_delay(self):
+        self.assertEqual(15, logic.connect_delay(20, True, 'remembered'))
+        self.assertEqual(60, logic.connect_delay(21, True, 'remembered'))
+        self.assertEqual(60, logic.connect_delay(9, False, 'port scan'))
+        self.assertEqual([60, 60, 120, 240, 480, 600, 600],
+                         [logic.connect_delay(n, False, 'remembered') for n in (0, 1, 2, 3, 4, 5, 5000)])
+
+    def test_recording_timer_counts_recorded_video(self):
+        part = Path(self.folder.name) / 'part.mp4'
+        time = [100.0]
+        session = self.mirrored(recording=True, recorder=FakeProcess(), recorder_part=str(part),
+                                part_start_pending=True)
+        session.record_clock = logic.RecordClock(lambda: time[0])
+        self.engine.publish()
+        view = self.engine.snapshot.sessions[0]
+        time[0] += 5
+        self.engine.update_part_starts()
+        self.assertEqual('REC 00:00:00', view.recording_text)
+        part.write_bytes(b'x')
+        self.engine.update_part_starts()
+        time[0] += 7
+        self.assertEqual('REC 00:00:07', view.recording_text)
+        session.recorder.exited = True
+        self.engine.update_part_starts()
+        time[0] += 60
+        self.assertEqual('REC 00:00:07', view.recording_text)
+
+
+class RecordClockTest(unittest.TestCase):
+    def test_pause_resume_and_discard(self):
+        time = [0.0]
+        clock = logic.RecordClock(lambda: time[0])
+        for action, step, expected in ((clock.start, 3, 3), (clock.start, 2, 5), (clock.stop, 9, 5),
+                                       (clock.commit, 9, 5), (clock.start, 4, 9), (clock.discard, 1, 5)):
+            action()
+            time[0] += step
+            self.assertEqual(expected, clock.elapsed())
+
+
+class RunHiddenTest(unittest.TestCase):
+    def test_on_wait_runs_during_a_stalled_command(self):
+        from scrcpy_monitor import system
+        calls = []
+        slow = [sys.executable, '-c', 'import time; time.sleep(30)']
+        self.assertEqual('', system.run_hidden(slow, 0.6, on_wait=lambda: calls.append(1)))
+        self.assertGreaterEqual(len(calls), 3)
 
 
 class ConnectFailureReasonTest(unittest.TestCase):
