@@ -269,7 +269,7 @@ def hidden_kwargs(new_group=True):
     return {'start_new_session': new_group}
 
 
-def run_hidden(args, timeout=10, env=None, include_stderr=False):
+def run_hidden(args, timeout=10, env=None, include_stderr=False, on_wait=None):
     try:
         process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    env=env, **hidden_kwargs())
@@ -281,11 +281,18 @@ def run_hidden(args, timeout=10, env=None, include_stderr=False):
                threading.Thread(target=lambda: err.append(process.stderr.read()), daemon=True)]
     for reader in readers:
         reader.start()
-    try:
-        process.wait(timeout)
-    except subprocess.TimeoutExpired:
-        kill_process(process)
-        return ''
+    deadline = time.monotonic() + timeout
+    while True:
+        left = max(0, deadline - time.monotonic())
+        try:
+            process.wait(min(0.1, left) if on_wait else left)
+            break
+        except subprocess.TimeoutExpired:
+            if time.monotonic() >= deadline:
+                kill_process(process)
+                return ''
+            if on_wait:
+                on_wait()
     readers[0].join(2)
     if not out:
         return ''

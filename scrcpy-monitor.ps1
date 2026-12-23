@@ -139,6 +139,8 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 $script:Prompts = 0
+$script:ClocksReady = $false
+$script:AdbError = ''
 
 if ($SendCtrlC) {
     Add-Type -Namespace ScrcpyMonitor -Name Console -MemberDefinition @'
@@ -329,6 +331,16 @@ function Close-RedirectedProcess([System.Diagnostics.Process]$Process) {
     $Process.Dispose()
 }
 
+function Wait-ProcessExit([System.Diagnostics.Process]$Process, [int]$TimeoutMs) {
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        $left = $TimeoutMs - $clock.ElapsedMilliseconds
+        if ($Process.WaitForExit([int][Math]::Max(0, [Math]::Min(100, $left)))) { return $true }
+        if ($left -le 0) { return $false }
+        Update-Clocks
+    }
+}
+
 function Invoke-Hidden([string]$FileName, [string[]]$Arguments, [int]$TimeoutMs = 10000, [switch]$ScrcpyEnvironment, [switch]$IncludeStdErr) {
     $psi = New-HiddenStartInfo $FileName (ConvertTo-ArgumentString $Arguments) -ScrcpyEnvironment:$ScrcpyEnvironment
     $psi.RedirectStandardOutput = $true
@@ -338,7 +350,7 @@ function Invoke-Hidden([string]$FileName, [string[]]$Arguments, [int]$TimeoutMs 
         $process = [System.Diagnostics.Process]::Start($psi)
         $stdout = $process.StandardOutput.ReadToEndAsync()
         $stderr = $process.StandardError.ReadToEndAsync()
-        if (-not $process.WaitForExit($TimeoutMs)) {
+        if (-not (Wait-ProcessExit $process $TimeoutMs)) {
             try { $process.Kill() } catch { }
             return ''
         }
@@ -357,13 +369,75 @@ function Invoke-Adb([string[]]$Arguments, [int]$TimeoutMs = 10000) {
     Invoke-Hidden $script:Adb $Arguments $TimeoutMs
 }
 
-function Get-AdbDevices {
+function Read-AdbDevices {
+    $output = Invoke-Hidden $script:Adb @('devices') 10000 -IncludeStdErr
+    if ($output -notmatch '(?m)^List of devices attached') {
+        $script:AdbError = (($output -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }) -join ' ')
+        if (-not $script:AdbError) { $script:AdbError = 'no answer from adb' }
+        return $null
+    }
     $devices = @{}
-    foreach ($line in ((Invoke-Adb @('devices')) -split "`r?`n")) {
+    foreach ($line in ($output -split "`r?`n")) {
         if ($line -match '^(\S+)\s+(device|offline|unauthorized|recovery|sideload|bootloader|authorizing|connecting|no permissions.*)$') {
             $devices[$Matches[1]] = $Matches[2]
         }
     }
+    $devices
+}
+
+function Get-AdbDevices {
+    $devices = Read-AdbDevices
+    if ($null -eq $devices) { return @{} }
+    $devices
+}
+
+function Test-DropHold($Session, [datetime]$Now) {
+    if ($Session.LastState -ne 'device' -or $Session.Disconnected -or $Session.UserClosed -or $Session.PoweringOff -or $Session.RestartingAt) { return $false }
+    if (-not $Session.WindowShown -or -not $Session.Display -or $Session.Display.HasExited) { return $false }
+    if ($Session.Recording -and (-not $Session.Recorder -or $Session.Recorder.HasExited)) { return $false }
+    -not $Session.DropSince -or ($Now - $Session.DropSince).TotalSeconds -lt 30
+}
+
+function Get-MonitoredDevices {
+    $now = Get-Date
+    $devices = Read-AdbDevices
+    if ($null -eq $devices) {
+        if (-not $script:AdbFailedSince) {
+            $script:AdbFailedSince = $now
+            Write-Log "adb devices failed ($($script:AdbError)); keeping the last device list and retrying."
+        }
+        if (($now - $script:AdbFailedSince).TotalSeconds -lt 30) { return $script:LastDevices }
+        return @{}
+    }
+    if ($script:AdbFailedSince) {
+        Write-Log ('adb devices works again after {0:0}s.' -f ($now - $script:AdbFailedSince).TotalSeconds)
+        $script:AdbFailedSince = $null
+    }
+    foreach ($address in @($devices.Keys)) {
+        if ($devices[$address] -eq 'device' -and $address -match '^[^\s:]+:\d+$') {
+            if ($script:WifiSeen.Add($address) -and $script:KnownWifi.Contains($address) -and $script:KnownWifi.IndexOf($address) -ne $script:KnownWifi.Count - 1) {
+                [void]$script:KnownWifi.Remove($address)
+                [void]$script:KnownWifi.Add($address)
+                Save-KnownWifi
+            }
+        }
+    }
+    foreach ($session in @($script:Sessions.Values)) {
+        if ($devices.ContainsKey($session.Serial)) {
+            if ($session.DropSince -and $devices[$session.Serial] -eq 'device') {
+                Write-Log ('[{0}] Listed by adb again after {1:0}s.' -f $session.Serial, ($now - $session.DropSince).TotalSeconds)
+                $session.DropSince = $null
+            }
+            continue
+        }
+        if (-not (Test-DropHold $session $now)) { continue }
+        if (-not $session.DropSince) {
+            $session.DropSince = $now
+            Write-Log "[$($session.Serial)] Not listed by adb while its window is open; reconnecting."
+        }
+        $devices[$session.Serial] = 'device'
+    }
+    $script:LastDevices = $devices
     $devices
 }
 
@@ -435,13 +509,13 @@ function Stop-ScrcpyProcess([System.Diagnostics.Process]$Process, [int]$TimeoutM
     if ($Process.HasExited) { return $true }
     $helper = Send-CtrlC $Process
     if ($helper) {
-        [void]$helper.WaitForExit(15000)
+        [void](Wait-ProcessExit $helper 15000)
         $helper.Dispose()
     }
-    if ($Process.WaitForExit($TimeoutMs)) { return $true }
+    if (Wait-ProcessExit $Process $TimeoutMs) { return $true }
     Write-Log "Process $($Process.Id) did not stop gracefully; killing it."
     Stop-ProcessTree $Process.Id
-    [void]$Process.WaitForExit(5000)
+    [void](Wait-ProcessExit $Process 5000)
     return $false
 }
 
@@ -637,6 +711,8 @@ function New-Session([string]$DeviceSerial, [string]$State) {
         BootedAt           = $null
         NextConnect        = Get-Date
         Connector          = $null
+        ConnectorStartedAt = $null
+        DropSince          = $null
         UserClosed         = $false
         Disconnected       = $false
         MissingSince       = $null
@@ -659,6 +735,8 @@ function New-Session([string]$DeviceSerial, [string]$State) {
         NextDisplayAttempt = Get-Date
         Recording          = $false
         RecordingStartedAt = $null
+        RecordedTime       = [TimeSpan]::Zero
+        PartClock          = $null
         RecordingBase      = $null
         Parts              = New-Object System.Collections.ArrayList
         Recorder           = $null
@@ -970,6 +1048,8 @@ function Start-Recording($Session) {
     }
     $Session.Recording = $true
     $Session.RecordingStartedAt = Get-Date
+    $Session.RecordedTime = [TimeSpan]::Zero
+    $Session.PartClock = $null
     $Session.RecordingBase = $null
     $Session.Parts.Clear()
     $Session.RecorderFailures = 0
@@ -1012,29 +1092,45 @@ function Start-RecorderPart($Session) {
     $Session.CodecErrorAt = $null
     $Session.RecorderPart = $part
     [void]$Session.Parts.Add($part)
-    if ($Session.CombineMember) {
-        $Session.PartStarts[$part] = $Session.RecorderStartedAt
-        $Session.PartStartPending = $true
-    }
+    if ($Session.CombineMember) { $Session.PartStarts[$part] = $Session.RecorderStartedAt }
+    $Session.PartStartPending = $true
 }
 
 function Update-PartStarts {
-    foreach ($session in @($script:Sessions.Values | Where-Object { $_.PartStartPending })) {
-        $part = $session.RecorderPart
-        if (-not $session.CombineMember -or -not $part -or -not $session.PartStarts.ContainsKey($part)) {
-            $session.PartStartPending = $false
+    foreach ($session in @($script:Sessions.Values | Where-Object { $_.Recorder })) {
+        if (-not $session.PartStartPending) {
+            if ($session.PartClock -and $session.PartClock.IsRunning -and $session.Recorder.HasExited) { $session.PartClock.Stop() }
             continue
         }
+        $part = $session.RecorderPart
         try {
             $file = New-Object System.IO.FileInfo $part
             if ($file.Exists -and $file.Length -gt 0) {
-                $session.PartStarts[$part] = Get-Date
+                if ($session.PartStarts.ContainsKey($part)) { $session.PartStarts[$part] = Get-Date }
+                $session.PartClock = [System.Diagnostics.Stopwatch]::StartNew()
+                if ($session.CombineMember -and -not $session.CombineMember.Group.Clock) { $session.CombineMember.Group.Clock = [System.Diagnostics.Stopwatch]::StartNew() }
                 $session.PartStartPending = $false
             }
         } catch {
             $session.PartStartPending = $false
         }
     }
+}
+
+function Complete-PartClock($Session, [bool]$Discard) {
+    if ($Session.PartClock -and -not $Discard) { $Session.RecordedTime += $Session.PartClock.Elapsed }
+    $Session.PartClock = $null
+    $Session.PartStartPending = $false
+}
+
+function Get-RecordingTime($Session) {
+    if ($Session.CombineMember) {
+        $clock = $Session.CombineMember.Group.Clock
+        if ($clock) { return $clock.Elapsed }
+        return [TimeSpan]::Zero
+    }
+    if ($Session.PartClock) { return $Session.RecordedTime + $Session.PartClock.Elapsed }
+    $Session.RecordedTime
 }
 
 function Test-EncoderFailure($Session) {
@@ -1056,6 +1152,7 @@ function Test-EncoderFailure($Session) {
 function Remove-RecorderPart($Session) {
     $Session.Parts.Remove($Session.RecorderPart)
     Remove-Item -LiteralPath $Session.RecorderPart -Force -ErrorAction SilentlyContinue
+    Complete-PartClock $Session $true
 }
 
 function Update-Recorder($Session, $Devices, [ref]$Ready) {
@@ -1066,11 +1163,12 @@ function Update-Recorder($Session, $Devices, [ref]$Ready) {
                    ($now - $Session.RecorderStartedAt).TotalSeconds -gt 20 -and -not (Test-Path -LiteralPath $Session.RecorderPart)
         if (-not $Session.Recorder.HasExited -and -not $encoderFailed -and -not $stalled) { return }
 
-        if (-not $Session.Recorder.HasExited) { Stop-ProcessTree $Session.Recorder.Id; [void]$Session.Recorder.WaitForExit(5000) }
+        if (-not $Session.Recorder.HasExited) { Stop-ProcessTree $Session.Recorder.Id; [void](Wait-ProcessExit $Session.Recorder 5000) }
         $exitCode = if ($Session.Recorder.HasExited) { $Session.Recorder.ExitCode } else { -1 }
         $ranSeconds = ($now - $Session.RecorderStartedAt).TotalSeconds
         $Session.Recorder.Dispose()
         $Session.Recorder = $null
+        if (-not $stalled -and -not $encoderFailed) { Complete-PartClock $Session $false }
 
         if ($stalled) {
             Remove-RecorderPart $Session
@@ -1143,6 +1241,7 @@ function Stop-Recording($Session) {
     $Session.CombineMember = $null
     $Session.PartStarts = @{}
     $Session.PartStartPending = $false
+    $Session.PartClock = $null
     $Session.Recorder = $null
     $Session.Parts.Clear()
     $Session.Stopping = $true
@@ -1304,7 +1403,7 @@ function Get-CombineSegments([string[]]$Parts, [hashtable]$PartStarts) {
 }
 
 function Start-CombinedRecording($Sessions) {
-    $group = [pscustomobject]@{ RequestedAt = Get-Date; Members = New-Object System.Collections.ArrayList; Finished = $false; Area = $script:ArrangeArea }
+    $group = [pscustomobject]@{ RequestedAt = Get-Date; Members = New-Object System.Collections.ArrayList; Finished = $false; Clock = $null; Area = $script:ArrangeArea }
     $started = New-Object System.Collections.ArrayList
     foreach ($session in @($Sessions | Sort-Object Title)) {
         if ($session.Recording -or $session.Stopping) { continue }
@@ -1358,7 +1457,6 @@ function Join-CombineHandover($Session) {
         if ($Session.Recording -and -not $Session.CombineMember -and -not $handover.Member.Group.Finished) {
             $Session.CombineMember = $handover.Member
             $Session.PartStarts = @{}
-            $Session.PartStartPending = $false
         } else {
             Complete-CombineMember $handover.Member @()
         }
@@ -1838,6 +1936,9 @@ function Update-Connects($Devices) {
         $script:Connects.Remove($job)
         Write-Log "adb connect $($job.Address): $output"
         $connected = $output -match '^(already )?connected to '
+        $attempt = $script:ConnectAttempts[$job.Address]
+        $failures = if ($connected) { 0 } elseif ($attempt) { $attempt.Failures + 1 } else { 1 }
+        $script:ConnectAttempts[$job.Address] = @{ At = Get-Date; Failures = $failures }
         if ($connected -and -not $job.Manual -and $output -notmatch '^already') {
             $usb = @($Devices.Keys | Where-Object { $Devices[$_] -eq 'device' -and (Get-ConnectionType $_) -eq 'USB' -and -not $script:MovedUsb.ContainsKey($_) -and -not ($script:Sessions.ContainsKey($_) -and $script:Sessions[$_].UserClosed) -and -not $script:ClosedSerials.ContainsKey($_) })
             if ($usb.Count -and $usb -contains (Get-DeviceProp $job.Address 'ro.serialno')) {
@@ -1919,6 +2020,8 @@ function Update-Discovery($Devices) {
             }
         }
     }
+    $remembered = $script:KnownWifi | Sort-Object { -not $script:WifiSeen.Contains($_) }, { if ($script:ConnectAttempts.ContainsKey($_)) { $script:ConnectAttempts[$_].At } else { [datetime]::MinValue } }, { -$script:KnownWifi.IndexOf($_) }
+    foreach ($address in @($remembered | Where-Object { $_ })) { Connect-Found $address 'remembered' $Devices $now }
     if ($script:Discovery -or $script:Probe) { return }
     if ($script:Scanning) {
         $script:Scanning = $false
@@ -1928,7 +2031,6 @@ function Update-Discovery($Devices) {
     if ($now -lt $script:NextDiscovery) { return }
     $script:NextDiscovery = $now.AddSeconds(15)
     $script:ScanFound.Clear()
-    foreach ($address in @($script:KnownWifi)) { Connect-Found $address 'remembered' $Devices $now }
     try {
         $script:Discovery = Start-AdbJob @('mdns', 'services')
     } catch {
@@ -1946,12 +2048,25 @@ function Update-Discovery($Devices) {
     }
 }
 
+function Get-ConnectDelay([string]$Address, [string]$Source) {
+    $attempt = $script:ConnectAttempts[$Address]
+    if (-not $attempt) { return 0 }
+    $seen = $script:WifiSeen.Contains($Address)
+    if ($seen -and $attempt.Failures -le 20) { return 15 }
+    if ($seen -or $Source -ne 'remembered') { return 60 }
+    [Math]::Min([double]600, 60 * [Math]::Pow(2, [Math]::Max(0, $attempt.Failures - 1)))
+}
+
 function Connect-Found([string]$Address, [string]$Source, $Devices, [datetime]$Now) {
     if ($script:Sessions.ContainsKey($Address)) { return }
     $state = $Devices[$Address]
     if ($state -and $state -ne 'offline') { return }
     if ($script:DiscoveryRetry.ContainsKey($Address) -and $Now -lt $script:DiscoveryRetry[$Address]) { return }
-    $script:DiscoveryRetry[$Address] = $Now.AddSeconds(60)
+    if (@($script:Connects | Where-Object { $_.Address -eq $Address }).Count) { return }
+    $attempt = $script:ConnectAttempts[$Address]
+    if ($attempt -and ($Now - $attempt.At).TotalSeconds -lt (Get-ConnectDelay $Address $Source)) { return }
+    if ($Source -eq 'remembered' -and @($script:Connects | Where-Object { -not $_.Manual }).Count -ge 4) { return }
+    $script:ConnectAttempts[$Address] = @{ At = $Now; Failures = $(if ($attempt) { $attempt.Failures } else { 0 }) }
     if ($state) {
         Write-Log "Wi-Fi device $Address is offline ($Source); reconnecting."
         [void](Invoke-Adb @('disconnect', $Address) 5000)
@@ -2083,6 +2198,7 @@ function Save-KnownWifi {
 function Start-Scan {
     if ($NoDiscovery -or $Serial.Count -or $script:Discovery -or $script:Probe) { return }
     $script:DiscoveryRetry.Clear()
+    $script:ConnectAttempts.Clear()
     $script:NextDiscovery = Get-Date
     $script:ProbeRequested = $true
     $script:DiscoveryStatus = 'Scanning for devices...'
@@ -2099,7 +2215,7 @@ function Invoke-Tick {
     Update-CombineHandovers
 
     $now = Get-Date
-    $devices = Get-AdbDevices
+    $devices = Get-MonitoredDevices
     $script:RemovedSerials.Clear()
     Update-Connects $devices
     Update-KnownWifi $devices
@@ -2137,8 +2253,9 @@ function Invoke-Tick {
             }
             $session.LastState = $state
         }
-        if ($state -eq 'device') { $session.MissingSince = $null } elseif (-not $session.MissingSince) { $session.MissingSince = $now }
-        if ($state -notin @('missing', 'offline')) { $session.GoneSince = $null } elseif (-not $session.GoneSince) { $session.GoneSince = $now }
+        $lostAt = if ($session.DropSince) { $session.DropSince } else { $now }
+        if ($state -eq 'device') { $session.MissingSince = $null } elseif (-not $session.MissingSince) { $session.MissingSince = $lostAt }
+        if ($state -notin @('missing', 'offline')) { $session.GoneSince = $null } elseif (-not $session.GoneSince) { $session.GoneSince = $lostAt }
         if ($state -ne 'device') { $session.BootedAt = $null }
         if ($script:Standby.ContainsKey($deviceSerial)) { Stop-PowerWatch $session } else { Update-PowerWatch $session $state $now }
         if ($state -ne 'device' -and (Test-DeviceGone $session $now)) {
@@ -2148,14 +2265,19 @@ function Invoke-Tick {
             if ($session.Name) { Show-Notification "$($session.Title) $reason and was removed from the list." }
             continue
         }
+        if ($session.Connector -and -not $session.Connector.HasExited -and ($now - $session.ConnectorStartedAt).TotalSeconds -ge 20) {
+            Write-Log "[$deviceSerial] adb connect did not finish within 20s; retrying."
+            try { $session.Connector.Kill(); [void]$session.Connector.WaitForExit(1000) } catch { }
+        }
         if ($session.Connector -and $session.Connector.HasExited) {
             $session.Connector.Dispose()
             $session.Connector = $null
             $session.NextConnect = $now.AddSeconds(5)
         }
-        if ($state -ne 'device' -and -not $session.Connector -and $deviceSerial -match '^[^\s:]+:\d+$' -and $now -ge $session.NextConnect) {
+        if (($state -ne 'device' -or $session.DropSince) -and -not $session.Connector -and $deviceSerial -match '^[^\s:]+:\d+$' -and $now -ge $session.NextConnect) {
             if ($state -eq 'offline') { [void](Invoke-Adb @('disconnect', $deviceSerial) 5000) }
             $session.Connector = [System.Diagnostics.Process]::Start((New-HiddenStartInfo $script:Adb (ConvertTo-ArgumentString @('connect', $deviceSerial))))
+            $session.ConnectorStartedAt = Get-Date
         }
         if ($script:Standby.ContainsKey($deviceSerial)) {
             if (-not $session.Name -and $state -eq 'device') { [void](Test-DeviceReady $session $devices) }
@@ -3606,9 +3728,10 @@ function Stop-ScreenPart($State) {
     $process = $State.Process
     if (-not $process) { return }
     $State.Process = $null
-    if ($State.PartStartedAt) {
-        $State.Elapsed += (Get-Date) - $State.PartStartedAt
-        $State.PartStartedAt = $null
+    $State.PartStartedAt = $null
+    if ($State.PartClock) {
+        $State.Elapsed += $State.PartClock.Elapsed
+        $State.PartClock = $null
     }
     try {
         if (-not $process.HasExited) {
@@ -3616,14 +3739,15 @@ function Stop-ScreenPart($State) {
             $process.StandardInput.Flush()
         }
     } catch { }
-    if (-not $process.WaitForExit(8000)) {
+    if (-not (Wait-ProcessExit $process 8000)) {
         Write-Log 'The screen recorder did not stop gracefully; killing it.'
         Stop-ProcessTree $process.Id
-        [void]$process.WaitForExit(3000)
+        [void](Wait-ProcessExit $process 3000)
     }
     try { $process.StandardInput.Dispose() } catch { }
     $process.Dispose()
     $State.DoneBytes += Get-FileLength $State.Part
+    $State.Bytes = $State.DoneBytes
 }
 
 function Restore-ScreenPart($State) {
@@ -3631,7 +3755,9 @@ function Restore-ScreenPart($State) {
     $quick = $State.PartStartedAt -and ((Get-Date) - $State.PartStartedAt).TotalSeconds -lt 5
     $tail = @(Get-Content -LiteralPath $State.PartLog -Tail 3 -ErrorAction SilentlyContinue) -join ' | '
     Write-Log "The screen recorder stopped unexpectedly (exit code $exitCode): $tail"
+    $elapsed = $State.Elapsed
     Stop-ScreenPart $State
+    if (-not (Get-FileLength $State.Part)) { $State.Elapsed = $elapsed }
     if ($quick -and $State.UsedDda) {
         $State.NoDda = $true
         Write-Log 'Falling back to GDI screen capture.'
@@ -3688,6 +3814,14 @@ function Update-ScreenFollow($State, [datetime]$Now) {
     } catch { }
 }
 
+function Update-ScreenClock($State) {
+    if ($State.Process -and -not $State.PartClock -and [System.IO.File]::Exists($State.Part)) { $State.PartClock = [System.Diagnostics.Stopwatch]::StartNew() }
+    if (-not $State.Frame) { return }
+    $elapsed = $State.Elapsed
+    if ($State.PartClock) { $elapsed += $State.PartClock.Elapsed }
+    $State.Frame.SetStatus((Format-Elapsed $elapsed), (Format-ScreenBytes $State.Bytes))
+}
+
 function Update-ScreenRecorder {
     $state = $script:ScreenRec
     if (-not $state) {
@@ -3702,14 +3836,13 @@ function Update-ScreenRecorder {
             Update-ScreenFollow $state $now
         }
     }
-    if ($state.Recording -and $state.Frame -and $now -ge $state.NextStatus) {
+    if (-not $state.Recording) { return }
+    if ($now -ge $state.NextStatus) {
         $state.NextStatus = $now.AddMilliseconds(500)
-        $elapsed = $state.Elapsed
-        if ($state.PartStartedAt) { $elapsed += $now - $state.PartStartedAt }
-        $bytes = $state.DoneBytes
-        if ($state.Process) { $bytes += Get-FileLength $state.Part }
-        $state.Frame.SetStatus(('{0:00}:{1:mm}:{1:ss}' -f [int][Math]::Floor($elapsed.TotalHours), $elapsed), (Format-ScreenBytes $bytes))
+        $state.Bytes = $state.DoneBytes
+        if ($state.Process) { $state.Bytes += Get-FileLength $state.Part }
     }
+    Update-ScreenClock $state
 }
 
 function Start-ScreenRecording {
@@ -3729,6 +3862,7 @@ function Start-ScreenRecording {
     $state.Failures.Clear()
     $state.Elapsed = [TimeSpan]::Zero
     $state.DoneBytes = 0L
+    $state.Bytes = 0L
     $state.NoDda = $false
     Get-ChildItem -LiteralPath $script:LogDir -Filter 'screen-record-part*.log' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
     try { Start-ScreenPart $state } catch {
@@ -3897,8 +4031,8 @@ function Open-ScreenRecorder([string]$Mode, [string]$Target = '', [string]$Label
     }
     $state = [pscustomobject]@{
         Mode = $Mode; Device = ''; Window = [IntPtr]::Zero; WindowSerial = ''; Label = 'Rectangle on screen'; Frame = $null
-        Recording = $false; Paused = $false; Process = $null; Part = $null; PartLog = $null; PartStartedAt = $null
-        Parts = (New-Object System.Collections.ArrayList); Base = $null; Elapsed = [TimeSpan]::Zero; DoneBytes = 0L
+        Recording = $false; Paused = $false; Process = $null; Part = $null; PartLog = $null; PartStartedAt = $null; PartClock = $null
+        Parts = (New-Object System.Collections.ArrayList); Base = $null; Elapsed = [TimeSpan]::Zero; DoneBytes = 0L; Bytes = 0L
         Failures = (New-Object System.Collections.ArrayList); NoDda = $false; UsedDda = $false; Displays = $displays
         Follow = $null; FollowSize = (Get-ScreenFollowSize); PendingSize = ''; ResizedAt = $null; NextStatus = Get-Date; NextFollow = Get-Date; NextWindowLookup = Get-Date
     }
@@ -5273,6 +5407,7 @@ function Open-Window([string[]]$Serials) {
             $session.MovedTo = $null
             $session.GoneSince = $null
             $session.MissingSince = $null
+            $session.DropSince = $null
             $session.RestartingAt = $null
             $session.PoweringOff = $false
             $session.NextConnect = Get-Date
@@ -5366,25 +5501,25 @@ function Update-UsbPriority($Devices) {
 function Invoke-PendingAction($Session) {
     $action = $Session.PendingAction
     $Session.PendingAction = $null
-    $serial = $Session.Serial
+    $deviceSerial = $Session.Serial
     switch ($action) {
         'disconnect' {
-            Write-Log "[$serial] adb disconnect: $((Invoke-Adb @('disconnect', $serial) 5000).Trim())"
+            Write-Log "[$deviceSerial] adb disconnect: $((Invoke-Adb @('disconnect', $deviceSerial) 5000).Trim())"
         }
         'usb' {
-            $output = (Invoke-Adb @('-s', $serial, 'usb') 5000).Trim()
-            Write-Log "[$serial] adb usb: $output"
+            $output = (Invoke-Adb @('-s', $deviceSerial, 'usb') 5000).Trim()
+            Write-Log "[$deviceSerial] adb usb: $output"
             if ($output -notmatch 'restarting in USB mode') { Undo-Move $Session "adb usb failed ($output)"; return }
-            [void](Invoke-Adb @('disconnect', $serial) 5000)
-            Remove-KnownWifi $serial
+            [void](Invoke-Adb @('disconnect', $deviceSerial) 5000)
+            Remove-KnownWifi $deviceSerial
             $script:ClosedSerials.Remove($Session.MoveAddress)
             $usbSession = $script:Sessions[$Session.MoveAddress]
             if ($usbSession -and $usbSession.UserClosed) { Open-Window @($usbSession.Serial) }
             $Session.MoveDeadline = (Get-Date).AddSeconds(30)
         }
         'tcpip' {
-            $output = (Invoke-Adb @('-s', $serial, 'tcpip', '5555') 5000).Trim()
-            Write-Log "[$serial] adb tcpip 5555: $output"
+            $output = (Invoke-Adb @('-s', $deviceSerial, 'tcpip', '5555') 5000).Trim()
+            Write-Log "[$deviceSerial] adb tcpip 5555: $output"
             if ($output -notmatch 'restarting in TCP mode') { Undo-Move $Session "adb tcpip failed ($output)"; return }
             $script:DelayedConnects[$Session.MoveAddress] = (Get-Date).AddSeconds(3)
             $Session.MoveDeadline = (Get-Date).AddSeconds(30)
@@ -5401,11 +5536,11 @@ function Remove-Session($Session) {
 }
 
 function Remove-Device($Session, [switch]$UserClosed) {
-    $serial = $Session.Serial
+    $deviceSerial = $Session.Serial
     $partners = @()
     if ($UserClosed) {
-        $partners = @($script:Standby.Keys | Where-Object { $script:Standby[$_] -eq $serial }) + @($script:Standby[$serial] | Where-Object { $_ })
-        foreach ($closed in @($serial) + $partners) { $script:ClosedSerials[$closed] = $false }
+        $partners = @($script:Standby.Keys | Where-Object { $script:Standby[$_] -eq $deviceSerial }) + @($script:Standby[$deviceSerial] | Where-Object { $_ })
+        foreach ($closed in @($deviceSerial) + $partners) { $script:ClosedSerials[$closed] = $false }
         Stop-DeviceLog (@($Session) + @($partners | ForEach-Object { $script:Sessions[$_] }))
     }
     Remove-Session $Session
@@ -6143,13 +6278,14 @@ function Get-SessionStatus($Session) {
         $state = if ($Session.LastState) { $Session.LastState } else { 'missing' }
         return "Waiting for device ($state)"
     }
+    if ($Session.DropSince) { return 'Reconnecting...' }
     if ($Session.Display) { return $(if ($Session.WindowShown) { 'Mirroring' } else { 'Waiting for video' }) }
     'Opening window'
 }
 
 function Get-SessionRecordingText($Session) {
     if (-not $Session.Recording) { return $(if ($Session.Stopping) { 'Saving...' } else { '' }) }
-    $text = 'REC {0}' -f (Format-Elapsed ((Get-Date) - $Session.RecordingStartedAt))
+    $text = 'REC {0}' -f (Format-Elapsed (Get-RecordingTime $Session))
     if ($Session.CombineMember) { $text = "REC combined $($text.Substring(4))" }
     if ($Session.Stopping) { $text += ' (saving previous)' }
     elseif (-not $Session.Recorder) { $text += ' (waiting for device)' }
@@ -6204,7 +6340,8 @@ function Update-Panel {
     if (-not $script:Panel -or $script:Panel.IsDisposed -or -not $script:Panel.Visible) { return }
     $list = $script:PanelList
     $sortColumn = $list.ListViewItemSorter.Column
-    $resort = $false
+    $resort = $script:PanelResort
+    $script:PanelResort = $false
     $paMismatch = Test-VersionMismatch $script:PaPackage
     $piaMismatch = Test-VersionMismatch $script:PiaPackage
     $list.BeginUpdate()
@@ -6257,6 +6394,34 @@ function Update-Panel {
     $scan = if ($NoDiscovery -or $Serial.Count) { 'Wi-Fi scan: off' } else { $script:DiscoveryStatus }
     if ($script:PanelScan.Text -ne $scan) { $script:PanelScan.Text = $scan }
     Update-PanelButtons
+}
+
+function Update-PanelClocks {
+    if (-not $script:Panel -or $script:Panel.IsDisposed -or -not $script:Panel.Visible) { return }
+    foreach ($session in @($script:Sessions.Values | Where-Object { $_.Recording -or $_.LogCapture })) {
+        $index = $script:PanelList.Items.IndexOfKey($session.Serial)
+        if ($index -lt 0) { continue }
+        $cells = $script:PanelList.Items[$index].SubItems
+        $texts = @{ 3 = (Get-SessionRecordingText $session); 4 = (Get-SessionLogText $session) }
+        foreach ($column in 3, 4) {
+            if ($cells[$column].Text -eq $texts[$column]) { continue }
+            $cells[$column].Text = $texts[$column]
+            if ($script:PanelList.ListViewItemSorter.Column -eq $column) { $script:PanelResort = $true }
+        }
+    }
+}
+
+function Update-Clocks {
+    if (-not $script:ClocksReady) { return }
+    try {
+        Update-PartStarts
+        if ($script:ScreenRec -and $script:ScreenRec.Recording) {
+            Update-ScreenClock $script:ScreenRec
+            if ($script:ScreenRec.Frame) { $script:ScreenRec.Frame.Update() }
+        }
+        Update-PanelClocks
+        if ($script:PanelList -and -not $script:PanelList.IsDisposed) { $script:PanelList.Update() }
+    } catch { }
 }
 
 function Show-Panel {
@@ -7951,6 +8116,10 @@ $script:ConnectPrompting = $false
 $script:Discovery = $null
 $script:NextDiscovery = Get-Date
 $script:DiscoveryRetry = @{}
+$script:ConnectAttempts = @{}
+$script:WifiSeen = New-Object System.Collections.Generic.HashSet[string]
+$script:LastDevices = @{}
+$script:AdbFailedSince = $null
 $script:DiscoveryStatus = 'Wi-Fi scan: waiting'
 $script:Probe = $null
 $script:ProbeRequested = $true
@@ -7981,6 +8150,7 @@ $script:Tray = $null
 $script:Panel = $null
 $script:PanelList = $null
 $script:PanelPending = $false
+$script:PanelResort = $false
 $script:About = $null
 $script:Guide = $null
 $script:ScrcpyVersion = $null
@@ -8056,9 +8226,10 @@ $script:FastTimer.add_Tick({
     Invoke-Safely { Update-UpdaterState }
     Invoke-Safely { Show-ConnectFailures }
     $script:FastTimerTicks++
-    if ($script:FastTimerTicks % 3 -eq 0) { Invoke-Safely { Update-Panel } }
+    if ($script:FastTimerTicks % 3 -eq 0) { Invoke-Safely { Update-Panel } } else { Invoke-Safely { Update-PanelClocks } }
 })
 $script:FastTimer.Start()
+$script:ClocksReady = $true
 
 $script:PanelPending = [bool]$script:Panel
 Invoke-Safely { Show-UpdateInstalled }

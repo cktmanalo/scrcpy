@@ -296,6 +296,7 @@ class Panel(QWidget):
         super().__init__()
         self.controller = controller
         self.items = {}
+        self.clock_resort = False
         self.setWindowTitle(title)
         self.resize(950, 380)
         layout = QVBoxLayout(self)
@@ -428,7 +429,8 @@ class Panel(QWidget):
         gray = QBrush(palette.color(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text))
         normal = QBrush(palette.color(QPalette.ColorRole.Text))
         seen = set()
-        resort = False
+        resort = self.clock_resort
+        self.clock_resort = False
         sort_column = self.list.sort_column
         for view in snapshot.sessions:
             seen.add(view.serial)
@@ -465,6 +467,18 @@ class Panel(QWidget):
         if self.scan_label.text() != scan:
             self.scan_label.setText(scan)
         self.update_buttons()
+
+    def update_clocks(self):
+        if not self.isVisible():
+            return
+        for view in self.controller.snapshot().sessions:
+            item = self.items.get(view.serial)
+            if item is None or not (view.recording or view.logging):
+                continue
+            for column, text in ((3, view.recording_text), (4, view.logs_text)):
+                if item.text(column) != text:
+                    item.setText(column, text)
+                    self.clock_resort = self.clock_resort or column == self.list.sort_column
 
     def update_buttons(self):
         snapshot = self.controller.snapshot()
@@ -671,6 +685,8 @@ class Controller(QObject):
         self.fast_ticks += 1
         if self.fast_ticks % 3 == 0:
             self.refresh()
+        elif self.panel:
+            self.panel.update_clocks()
 
     def process_events(self):
         while True:
