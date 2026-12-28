@@ -140,6 +140,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 $script:Prompts = 0
 $script:ClocksReady = $false
+$script:CtrlCHelper = $null
 $script:AdbError = ''
 
 if ($SendCtrlC) {
@@ -150,12 +151,21 @@ if ($SendCtrlC) {
 [DllImport("kernel32.dll", SetLastError = true)] public static extern bool GenerateConsoleCtrlEvent(uint ctrlEvent, uint processGroupId);
 '@
     [void][ScrcpyMonitor.Console]::FreeConsole()
-    if (-not [ScrcpyMonitor.Console]::AttachConsole([uint32]$SendCtrlC)) { exit 2 }
-    [void][ScrcpyMonitor.Console]::SetConsoleCtrlHandler([IntPtr]::Zero, $true)
-    $sent = [ScrcpyMonitor.Console]::GenerateConsoleCtrlEvent(0, 0)
-    [void][ScrcpyMonitor.Console]::FreeConsole()
-    if ($sent) { exit 0 }
-    exit 3
+    function Send-ConsoleCtrlC([uint32]$ProcessId) {
+        if (-not [ScrcpyMonitor.Console]::AttachConsole($ProcessId)) { return 2 }
+        [void][ScrcpyMonitor.Console]::SetConsoleCtrlHandler([IntPtr]::Zero, $true)
+        $sent = [ScrcpyMonitor.Console]::GenerateConsoleCtrlEvent(0, 0)
+        [void][ScrcpyMonitor.Console]::FreeConsole()
+        if ($sent) { return 0 }
+        3
+    }
+    if ($SendCtrlC -gt 0) { exit (Send-ConsoleCtrlC $SendCtrlC) }
+    $reader = [Console]::In
+    while ($null -ne ($line = $reader.ReadLine())) {
+        $target = $line -replace '\D'
+        if ($target) { [void](Send-ConsoleCtrlC $target) }
+    }
+    exit 0
 }
 
 $script:StateDir = Join-Path $env:TEMP 'scrcpy-monitor'
@@ -482,6 +492,28 @@ function Stop-ProcessTree([int]$ProcessId) {
     [void](Invoke-Hidden (Join-Path $env:SystemRoot 'System32\taskkill.exe') @('/PID', "$ProcessId", '/T', '/F') 10000)
 }
 
+function Start-CtrlCHelper {
+    if ($script:CtrlCHelper) {
+        if (-not $script:CtrlCHelper.HasExited) { return }
+        Stop-CtrlCHelper
+    }
+    try {
+        $psi = New-HiddenStartInfo $script:PowerShellExe ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -SendCtrlC -1' -f $PSCommandPath)
+        $psi.RedirectStandardInput = $true
+        $script:CtrlCHelper = [System.Diagnostics.Process]::Start($psi)
+    } catch {
+        Write-Log "Could not start the Ctrl+C helper: $($_.Exception.Message)"
+    }
+}
+
+function Stop-CtrlCHelper {
+    if (-not $script:CtrlCHelper) { return }
+    try { $script:CtrlCHelper.StandardInput.Close() } catch { }
+    try { if (-not $script:CtrlCHelper.WaitForExit(3000)) { $script:CtrlCHelper.Kill() } } catch { }
+    $script:CtrlCHelper.Dispose()
+    $script:CtrlCHelper = $null
+}
+
 function Send-CtrlC([System.Diagnostics.Process]$Process) {
     if ($script:SessionEnding) {
         try {
@@ -495,6 +527,15 @@ function Send-CtrlC([System.Diagnostics.Process]$Process) {
             Write-Log "Could not send Ctrl+C to process $($Process.Id): $($_.Exception.Message)"
         }
         return $null
+    }
+    if ($script:CtrlCHelper -and -not $script:CtrlCHelper.HasExited) {
+        try {
+            $script:CtrlCHelper.StandardInput.WriteLine($Process.Id)
+            $script:CtrlCHelper.StandardInput.Flush()
+            return $null
+        } catch {
+            Write-Log "The Ctrl+C helper is not responding: $($_.Exception.Message)"
+        }
     }
     try {
         $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -SendCtrlC {1}' -f $PSCommandPath, $Process.Id
@@ -524,6 +565,9 @@ function Test-VideoFile([string]$Path) {
     if ((Get-Item -LiteralPath $Path).Length -lt 1024) { return $false }
     if (-not $script:Ffprobe -or $script:SessionEnding) { return $true }
     $duration = (Invoke-Hidden $script:Ffprobe @('-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', $Path) 30000).Trim()
+    if ($duration -eq 'N/A') {
+        return [bool](Invoke-Hidden $script:Ffprobe @('-v', 'error', '-select_streams', 'v:0', '-read_intervals', '%+#1', '-show_entries', 'packet=size', '-of', 'default=nw=1:nk=1', $Path) 30000).Trim()
+    }
     $value = 0.0
     [double]::TryParse($duration, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$value) -and $value -gt 0
 }
@@ -735,8 +779,7 @@ function New-Session([string]$DeviceSerial, [string]$State) {
         NextDisplayAttempt = Get-Date
         Recording          = $false
         RecordingStartedAt = $null
-        RecordedTime       = [TimeSpan]::Zero
-        PartClock          = $null
+        RecordClock        = New-RecordClock
         RecordingBase      = $null
         Parts              = New-Object System.Collections.ArrayList
         Recorder           = $null
@@ -1037,6 +1080,53 @@ function Update-Display($Session, $Devices, [ref]$Ready) {
     }
 }
 
+function New-RecordClock {
+    [pscustomobject]@{ Recorded = 0.0; Lead = 0.0; Credit = 0.0; Waiting = $null; Part = $null }
+}
+
+function Get-RecordClockLead($Clock) {
+    if ($Clock.Part) { return [Math]::Max(0.0, $Clock.Lead - 0.05 * $Clock.Part.Elapsed.TotalSeconds) }
+    if ($Clock.Waiting) { return [Math]::Max($Clock.Lead, [Math]::Min(60.0, $Clock.Lead + $Clock.Waiting.Elapsed.TotalSeconds)) }
+    $Clock.Lead
+}
+
+function Request-RecordClock($Clock) {
+    if (-not $Clock.Part -and -not $Clock.Waiting) { $Clock.Waiting = [System.Diagnostics.Stopwatch]::StartNew() }
+}
+
+function Start-RecordClock($Clock, [double]$Credit = 0) {
+    if ($Clock.Part) { return }
+    $Clock.Lead = [Math]::Max(0.0, (Get-RecordClockLead $Clock) - $Credit)
+    $Clock.Credit = $Credit
+    $Clock.Waiting = $null
+    $Clock.Part = [System.Diagnostics.Stopwatch]::StartNew()
+}
+
+function Suspend-RecordClock($Clock) {
+    if ($Clock.Part) {
+        $Clock.Part.Stop()
+        return
+    }
+    $Clock.Lead = Get-RecordClockLead $Clock
+    $Clock.Waiting = $null
+}
+
+function Complete-RecordClock($Clock, [bool]$Discard) {
+    if (-not $Clock.Part) { return }
+    $lead = Get-RecordClockLead $Clock
+    $length = $Clock.Credit + $Clock.Part.Elapsed.TotalSeconds
+    if ($Discard) { $lead = [Math]::Max($lead, [Math]::Min(60.0, $lead + $length)) } else { $Clock.Recorded += $length }
+    $Clock.Lead = $lead
+    $Clock.Credit = 0.0
+    $Clock.Part = $null
+}
+
+function Get-RecordClockTime($Clock) {
+    $seconds = $Clock.Recorded + $Clock.Credit + (Get-RecordClockLead $Clock)
+    if ($Clock.Part) { $seconds += $Clock.Part.Elapsed.TotalSeconds }
+    [TimeSpan]::FromSeconds($seconds)
+}
+
 function Start-Recording($Session) {
     if ($Session.Recording -or $Session.UserClosed -or $script:Standby.ContainsKey($Session.Serial)) { return }
     if ((Get-DiskLevel (Get-RecordFreeSpace)) -eq 'critical') {
@@ -1048,8 +1138,8 @@ function Start-Recording($Session) {
     }
     $Session.Recording = $true
     $Session.RecordingStartedAt = Get-Date
-    $Session.RecordedTime = [TimeSpan]::Zero
-    $Session.PartClock = $null
+    $Session.RecordClock = New-RecordClock
+    Request-RecordClock $Session.RecordClock
     $Session.RecordingBase = $null
     $Session.Parts.Clear()
     $Session.RecorderFailures = 0
@@ -1057,6 +1147,7 @@ function Start-Recording($Session) {
     Set-RecordState $Session
     Get-ChildItem -LiteralPath $script:LogDir -Filter "$($Session.SafeSerial)-record*.log" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
     Show-Notification "Recording requested for $($Session.Title)."
+    if ($script:Timer) { Request-Tick }
 }
 
 function Start-RecorderPart($Session) {
@@ -1086,6 +1177,7 @@ function Start-RecorderPart($Session) {
 
     $Session.RecorderLog = Join-Path $script:LogDir ('{0}-record-part{1:D2}.log' -f $Session.SafeSerial, ($Session.Parts.Count + 1))
     Stop-OrphanServers $Session.Serial
+    Start-CtrlCHelper
     Write-Log "[$($Session.Serial)] Starting recorder: $(ConvertTo-ArgumentString $arguments)"
     $Session.Recorder = Start-ScrcpyProcess $arguments $Session.RecorderLog
     $Session.RecorderStartedAt = Get-Date
@@ -1099,7 +1191,7 @@ function Start-RecorderPart($Session) {
 function Update-PartStarts {
     foreach ($session in @($script:Sessions.Values | Where-Object { $_.Recorder })) {
         if (-not $session.PartStartPending) {
-            if ($session.PartClock -and $session.PartClock.IsRunning -and $session.Recorder.HasExited) { $session.PartClock.Stop() }
+            if ($session.RecordClock.Part -and $session.RecordClock.Part.IsRunning -and $session.Recorder.HasExited) { Suspend-RecordClock $session.RecordClock }
             continue
         }
         $part = $session.RecorderPart
@@ -1107,8 +1199,8 @@ function Update-PartStarts {
             $file = New-Object System.IO.FileInfo $part
             if ($file.Exists -and $file.Length -gt 0) {
                 if ($session.PartStarts.ContainsKey($part)) { $session.PartStarts[$part] = Get-Date }
-                $session.PartClock = [System.Diagnostics.Stopwatch]::StartNew()
-                if ($session.CombineMember -and -not $session.CombineMember.Group.Clock) { $session.CombineMember.Group.Clock = [System.Diagnostics.Stopwatch]::StartNew() }
+                Start-RecordClock $session.RecordClock
+                if ($session.CombineMember) { Start-RecordClock $session.CombineMember.Group.Clock }
                 $session.PartStartPending = $false
             }
         } catch {
@@ -1118,19 +1210,14 @@ function Update-PartStarts {
 }
 
 function Complete-PartClock($Session, [bool]$Discard) {
-    if ($Session.PartClock -and -not $Discard) { $Session.RecordedTime += $Session.PartClock.Elapsed }
-    $Session.PartClock = $null
+    Complete-RecordClock $Session.RecordClock $Discard
+    if ($Discard) { Request-RecordClock $Session.RecordClock }
     $Session.PartStartPending = $false
 }
 
 function Get-RecordingTime($Session) {
-    if ($Session.CombineMember) {
-        $clock = $Session.CombineMember.Group.Clock
-        if ($clock) { return $clock.Elapsed }
-        return [TimeSpan]::Zero
-    }
-    if ($Session.PartClock) { return $Session.RecordedTime + $Session.PartClock.Elapsed }
-    $Session.RecordedTime
+    if ($Session.CombineMember) { return Get-RecordClockTime $Session.CombineMember.Group.Clock }
+    Get-RecordClockTime $Session.RecordClock
 }
 
 function Test-EncoderFailure($Session) {
@@ -1219,6 +1306,7 @@ function Update-Recorder($Session, $Devices, [ref]$Ready) {
         $Session.RecorderFailures++
         $Session.NextRecordAttempt = $now.AddSeconds(5 * $Session.RecorderFailures)
         Write-Log "[$($Session.Serial)] Failed to start recorder: $($_.Exception.Message)"
+        if ($Session.RecorderFailures -eq 1) { Show-Notification "Could not start recording $($Session.Title); trying again. $($_.Exception.Message)" 'Warning' }
     }
 }
 
@@ -1241,7 +1329,6 @@ function Stop-Recording($Session) {
     $Session.CombineMember = $null
     $Session.PartStarts = @{}
     $Session.PartStartPending = $false
-    $Session.PartClock = $null
     $Session.Recorder = $null
     $Session.Parts.Clear()
     $Session.Stopping = $true
@@ -1403,7 +1490,8 @@ function Get-CombineSegments([string[]]$Parts, [hashtable]$PartStarts) {
 }
 
 function Start-CombinedRecording($Sessions) {
-    $group = [pscustomobject]@{ RequestedAt = Get-Date; Members = New-Object System.Collections.ArrayList; Finished = $false; Clock = $null; Area = $script:ArrangeArea }
+    $group = [pscustomobject]@{ RequestedAt = Get-Date; Members = New-Object System.Collections.ArrayList; Finished = $false; Clock = (New-RecordClock); Area = $script:ArrangeArea }
+    Request-RecordClock $group.Clock
     $started = New-Object System.Collections.ArrayList
     foreach ($session in @($Sessions | Sort-Object Title)) {
         if ($session.Recording -or $session.Stopping) { continue }
@@ -2967,8 +3055,13 @@ namespace ScrcpyMonitor {
             bool resize = (fileSize ?? "").Length != size.Length;
             time = elapsed ?? "";
             size = fileSize ?? "";
+            foreach (var button in buttons) {
+                if (button.Id == "time") button.Text = time;
+                else if (button.Id == "bytes") button.Text = size;
+            }
             if (resize) RunPerMonitor(Arrange);
-            Invalidate();
+            else Invalidate(toolbar);
+            Update();
         }
 
         void RunPerMonitor(MethodInvoker action) {
@@ -3662,6 +3755,7 @@ function Get-ScreenArea($State, $Displays) {
 }
 
 function Start-ScreenPart($State) {
+    Request-RecordClock $State.Clock
     $displays = @([ScrcpyMonitor.ScreenNative]::Displays())
     if (-not $displays.Count) { throw 'No screen was found.' }
     $State.Displays = $displays
@@ -3711,8 +3805,8 @@ function Start-ScreenPart($State) {
     $index = $State.Parts.Count + 1
     $part = '{0}_part{1:D2}.mkv' -f $State.Base, $index
     $log = Join-Path $script:LogDir ('screen-record-part{0:D2}.log' -f $index)
-    $arguments = @('-hide_banner', '-loglevel', 'warning', '-nostats', '-stats_period', '0.05') + $inputArgs + @('-filter_complex', $graph, '-map', '[v]') +
-                 (Get-CombineEncoderArgs) + @('-pix_fmt', 'yuv420p', '-g', '60', '-y', $part)
+    $arguments = @('-hide_banner', '-loglevel', 'level+info', '-nostats', '-stats_period', '0.05') + $inputArgs + @('-filter_complex', $graph, '-map', '[v]') +
+                 (Get-CombineEncoderArgs) + @('-pix_fmt', 'yuv420p', '-g', '60', '-flush_packets', '1', '-cluster_time_limit', '1000', '-y', $part)
     $psi = New-HiddenStartInfo $env:ComSpec ('/d /s /c ""{0}" {1} 2> "{2}""' -f $script:Ffmpeg, (ConvertTo-ArgumentString $arguments), $log)
     $psi.RedirectStandardInput = $true
     Write-Log "Starting screen recorder: $(ConvertTo-ArgumentString $arguments)"
@@ -3720,19 +3814,17 @@ function Start-ScreenPart($State) {
     $State.Part = $part
     $State.PartLog = $log
     $State.PartStartedAt = Get-Date
+    $State.PartFileClock = $null
     $State.UsedDda = $useDda
     [void]$State.Parts.Add($part)
 }
 
-function Stop-ScreenPart($State) {
+function Stop-ScreenPart($State, [bool]$Failed = $false) {
     $process = $State.Process
     if (-not $process) { return }
     $State.Process = $null
     $State.PartStartedAt = $null
-    if ($State.PartClock) {
-        $State.Elapsed += $State.PartClock.Elapsed
-        $State.PartClock = $null
-    }
+    Suspend-RecordClock $State.Clock
     try {
         if (-not $process.HasExited) {
             $process.StandardInput.Write('q')
@@ -3746,18 +3838,19 @@ function Stop-ScreenPart($State) {
     }
     try { $process.StandardInput.Dispose() } catch { }
     $process.Dispose()
-    $State.DoneBytes += Get-FileLength $State.Part
+    $length = Get-FileLength $State.Part
+    Complete-RecordClock $State.Clock ($Failed -and $length -lt 1024)
+    $State.DoneBytes += $length
     $State.Bytes = $State.DoneBytes
 }
 
 function Restore-ScreenPart($State) {
     $exitCode = $State.Process.ExitCode
     $quick = $State.PartStartedAt -and ((Get-Date) - $State.PartStartedAt).TotalSeconds -lt 5
-    $tail = @(Get-Content -LiteralPath $State.PartLog -Tail 3 -ErrorAction SilentlyContinue) -join ' | '
+    $problems = @(Get-Content -LiteralPath $State.PartLog -Tail 100 -ErrorAction SilentlyContinue) -match '\[(warning|error|fatal|panic)\] '
+    $tail = (@($problems | Select-Object -Last 3) -replace '\[(warning|error|fatal|panic)\] ', '') -join ' | '
     Write-Log "The screen recorder stopped unexpectedly (exit code $exitCode): $tail"
-    $elapsed = $State.Elapsed
-    Stop-ScreenPart $State
-    if (-not (Get-FileLength $State.Part)) { $State.Elapsed = $elapsed }
+    Stop-ScreenPart $State $true
     if ($quick -and $State.UsedDda) {
         $State.NoDda = $true
         Write-Log 'Falling back to GDI screen capture.'
@@ -3814,12 +3907,28 @@ function Update-ScreenFollow($State, [datetime]$Now) {
     } catch { }
 }
 
+function Test-ScreenCaptureStarted([string]$LogPath) {
+    $reader = $null
+    try {
+        $reader = New-Object System.IO.StreamReader ([System.IO.File]::Open($LogPath, 'Open', 'Read', 'ReadWrite'))
+        $reader.ReadToEnd().Contains('Output #0')
+    } catch {
+        $false
+    } finally {
+        if ($reader) { $reader.Dispose() }
+    }
+}
+
 function Update-ScreenClock($State) {
-    if ($State.Process -and -not $State.PartClock -and [System.IO.File]::Exists($State.Part)) { $State.PartClock = [System.Diagnostics.Stopwatch]::StartNew() }
+    if ($State.Process -and -not $State.Clock.Part) {
+        if (-not $State.PartFileClock) {
+            if ([System.IO.File]::Exists($State.Part)) { $State.PartFileClock = [System.Diagnostics.Stopwatch]::StartNew() }
+        } elseif ((Test-ScreenCaptureStarted $State.PartLog) -or (Get-FileLength $State.Part)) {
+            Start-RecordClock $State.Clock ($State.PartFileClock.Elapsed.TotalSeconds / 2)
+        }
+    }
     if (-not $State.Frame) { return }
-    $elapsed = $State.Elapsed
-    if ($State.PartClock) { $elapsed += $State.PartClock.Elapsed }
-    $State.Frame.SetStatus((Format-Elapsed $elapsed), (Format-ScreenBytes $State.Bytes))
+    $State.Frame.SetStatus((Format-Elapsed (Get-RecordClockTime $State.Clock)), (Format-ScreenBytes $State.Bytes))
 }
 
 function Update-ScreenRecorder {
@@ -3849,7 +3958,12 @@ function Start-ScreenRecording {
     $state = $script:ScreenRec
     if (-not $state -or $state.Recording) { return }
     if (-not (Confirm-RecordSpace) -or $script:ScreenRec -ne $state -or $state.Recording) { return }
-    $folder = Get-ScreenFolder
+    $clock = New-RecordClock
+    Request-RecordClock $clock
+    try { $folder = Get-ScreenFolder } catch {
+        Show-Notification "Could not start the screen recording: $($_.Exception.Message)" 'Warning'
+        return
+    }
     $stem = 'Screen_Capture_{0:yyyyMMdd_HHmmss}' -f (Get-Date)
     $base = Join-Path $folder $stem
     $suffix = 2
@@ -3860,19 +3974,24 @@ function Start-ScreenRecording {
     $state.Base = $base
     $state.Parts.Clear()
     $state.Failures.Clear()
-    $state.Elapsed = [TimeSpan]::Zero
+    $state.Clock = $clock
     $state.DoneBytes = 0L
     $state.Bytes = 0L
     $state.NoDda = $false
     Get-ChildItem -LiteralPath $script:LogDir -Filter 'screen-record-part*.log' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
-    try { Start-ScreenPart $state } catch {
-        Show-Notification "Could not start the screen recording: $($_.Exception.Message)" 'Warning'
-        return
-    }
     $state.Recording = $true
     $state.Paused = $false
     $state.NextStatus = Get-Date
-    if ($state.Frame) { $state.Frame.SetState($true, $false) }
+    if ($state.Frame) {
+        $state.Frame.SetState($true, $false)
+        $state.Frame.Update()
+    }
+    try { Start-ScreenPart $state } catch {
+        $state.Recording = $false
+        if ($state.Frame) { $state.Frame.SetState($false, $false) }
+        Show-Notification "Could not start the screen recording: $($_.Exception.Message)" 'Warning'
+        return
+    }
     Write-Log "Screen recording started: $($state.Label)"
     Update-TrayText
 }
@@ -4031,8 +4150,8 @@ function Open-ScreenRecorder([string]$Mode, [string]$Target = '', [string]$Label
     }
     $state = [pscustomobject]@{
         Mode = $Mode; Device = ''; Window = [IntPtr]::Zero; WindowSerial = ''; Label = 'Rectangle on screen'; Frame = $null
-        Recording = $false; Paused = $false; Process = $null; Part = $null; PartLog = $null; PartStartedAt = $null; PartClock = $null
-        Parts = (New-Object System.Collections.ArrayList); Base = $null; Elapsed = [TimeSpan]::Zero; DoneBytes = 0L; Bytes = 0L
+        Recording = $false; Paused = $false; Process = $null; Part = $null; PartLog = $null; PartStartedAt = $null; PartFileClock = $null
+        Parts = (New-Object System.Collections.ArrayList); Base = $null; Clock = (New-RecordClock); DoneBytes = 0L; Bytes = 0L
         Failures = (New-Object System.Collections.ArrayList); NoDda = $false; UsedDda = $false; Displays = $displays
         Follow = $null; FollowSize = (Get-ScreenFollowSize); PendingSize = ''; ResizedAt = $null; NextStatus = Get-Date; NextFollow = Get-Date; NextWindowLookup = Get-Date
     }
@@ -5355,6 +5474,7 @@ function Stop-Monitor {
         if (-not $script:SessionEnding) { Invoke-Safely { Update-Labels 120000 -Force } }
         Invoke-Safely { Stop-Labels }
     } finally {
+        Invoke-Safely { Stop-CtrlCHelper }
         if ($script:ScreenKeys) { Invoke-Safely { $script:ScreenKeys.Dispose() } }
         if ($script:MenuKey) { Invoke-Safely { $script:MenuKey.Dispose() } }
         if ($script:SnipKey) { Invoke-Safely { $script:SnipKey.Dispose() } }

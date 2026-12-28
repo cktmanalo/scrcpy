@@ -360,35 +360,56 @@ def format_elapsed(seconds):
 
 
 class RecordClock:
+    MAX_LEAD = 60.0
+    CATCH_UP = 0.05
+
     def __init__(self, now=time.monotonic):
         self._now = now
-        self._state = (0.0, None, None)
+        self._state = (0.0, 0.0, None, None, None)
 
     @property
     def started(self):
-        return self._state[1] is not None
+        return self._state[3] is not None
 
-    def start(self):
-        base, started, _ = self._state
-        if started is None:
-            self._state = (base, self._now(), None)
+    def _split(self):
+        recorded, lead, waiting, started, stopped = self._state
+        if started is not None:
+            length = (self._now() if stopped is None else stopped) - started
+            return recorded, length, max(0.0, lead - self.CATCH_UP * length)
+        if waiting is not None:
+            lead = max(lead, min(self.MAX_LEAD, lead + self._now() - waiting))
+        return recorded, 0.0, lead
+
+    def request(self):
+        recorded, lead, waiting, started, _ = self._state
+        if started is None and waiting is None:
+            self._state = (recorded, lead, self._now(), None, None)
+
+    def start(self, credit=0.0):
+        if not self.started:
+            recorded, _, lead = self._split()
+            now = self._now()
+            self._state = (recorded, max(0.0, lead - credit) + self.CATCH_UP * credit, None, now - credit, None)
 
     def stop(self):
-        base, started, stopped = self._state
-        if started is not None and stopped is None:
-            self._state = (base, started, self._now())
+        recorded, lead, _, started, stopped = self._state
+        if started is None:
+            self._state = (recorded, self._split()[2], None, None, None)
+        elif stopped is None:
+            self._state = (recorded, lead, None, started, self._now())
 
     def commit(self):
-        self._state = (self.elapsed(), None, None)
+        if self.started:
+            recorded, length, lead = self._split()
+            self._state = (recorded + length, lead, None, None, None)
 
     def discard(self):
-        self._state = (self._state[0], None, None)
+        if self.started:
+            recorded, length, lead = self._split()
+            self._state = (recorded, max(lead, min(self.MAX_LEAD, lead + length)), None, None, None)
 
     def elapsed(self):
-        base, started, stopped = self._state
-        if started is None:
-            return base
-        return base + (self._now() if stopped is None else stopped) - started
+        return sum(self._split())
 
 
 def format_seconds(value):
@@ -662,12 +683,13 @@ def screen_capture_command(kind, sources, area, follow, encoder_args, output, di
         graph = '[0:v]null'
     if crop:
         graph += f',crop=w={width}:h={height}:x={x}:y={y}:exact=1'
-    head = ['-hide_banner', '-loglevel', 'warning', '-nostats', '-stats_period', '0.05']
+    head = ['-hide_banner', '-loglevel', 'warning' if shot else 'level+info', '-nostats', '-stats_period', '0.05']
     if shot:
         return head + inputs + ['-filter_complex', graph + ',format=rgb24[v]', '-map', '[v]', '-frames:v', '1',
                                 '-update', '1', '-y', output], None
     args = (head + inputs + ['-filter_complex', graph + ',format=yuv420p[v]', '-map', '[v]'] + list(encoder_args)
-            + ['-pix_fmt', 'yuv420p', '-g', '60', '-y', output])
+            + ['-pix_fmt', 'yuv420p', '-g', '60', '-flush_packets', '1',
+               '-cluster_time_limit', '1000', '-y', output])
     return args, {'box': box, 'width': width, 'height': height, 'x': x, 'y': y} if follow else None
 
 

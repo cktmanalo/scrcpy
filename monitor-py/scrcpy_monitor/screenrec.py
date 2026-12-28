@@ -1,6 +1,7 @@
 import ctypes
 import ctypes.util
 import os
+import re
 import select
 import subprocess
 import threading
@@ -27,6 +28,7 @@ BAR_HOVER = QColor(70, 70, 78)
 GREY = QColor(110, 110, 110)
 LIGHT = QColor(220, 220, 220)
 WHITE = QColor(255, 255, 255)
+PROBLEM = r'\[(warning|error|fatal|panic)\] '
 FOLLOW_SIZES = [f'{w}x{h}' for w, h in logic.SCREEN_FOLLOW_SIZES]
 EDGE_CURSORS = {1: Qt.CursorShape.SizeHorCursor, 4: Qt.CursorShape.SizeHorCursor, 2: Qt.CursorShape.SizeVerCursor,
                 8: Qt.CursorShape.SizeVerCursor, 3: Qt.CursorShape.SizeFDiagCursor,
@@ -423,10 +425,14 @@ class Frame(QObject):
             return
         resize = len(size) != len(self.size_text)
         self.time_text, self.size_text = elapsed, size
+        for button in self.toolbar.buttons:
+            if button['id'] == 'time':
+                button['text'] = elapsed
+            elif button['id'] == 'bytes':
+                button['text'] = size
         if resize:
             self.arrange()
-        else:
-            self.toolbar.update()
+        self.toolbar.repaint()
 
     def begin_resize(self, edges, point):
         self.resize_edges = edges
@@ -932,6 +938,7 @@ class ScreenRecorder(QObject):
         self.parts = []
         self.base = None
         self.clock = logic.RecordClock()
+        self.part_file_at = None
         self.bytes = 0
         self.done_bytes = 0
         self.failures = deque()
@@ -1060,6 +1067,7 @@ class ScreenRecorder(QObject):
         return not IS_WINDOWS and self.frame is not None and self.frame.toolbar_inside()
 
     def start_part(self):
+        self.clock.request()
         space = self.load_space()
         if not space.displays:
             raise RuntimeError('No screen was found.')
@@ -1084,6 +1092,7 @@ class ScreenRecorder(QObject):
                                             stdout=subprocess.DEVNULL, stderr=handle, **hidden_kwargs())
         self.part = part
         self.part_log = part_log
+        self.part_file_at = None
         self.parts.append(part)
 
     def stop_part(self, failed=False):
@@ -1111,7 +1120,7 @@ class ScreenRecorder(QObject):
         except (OSError, ValueError):
             pass
         size = _size(self.part)
-        if failed and not size:
+        if failed and size < 1024:
             self.clock.discard()
         else:
             self.clock.commit()
@@ -1123,7 +1132,23 @@ class ScreenRecorder(QObject):
             lines = Path(self.part_log).read_text(encoding='utf-8', errors='replace').splitlines()
         except OSError:
             return ''
+        lines = [re.sub(PROBLEM, '', line) for line in lines if re.search(PROBLEM, line)]
         return ' | '.join(lines[-3:])
+
+    def update_clock(self):
+        if not self.process or self.clock.started:
+            return
+        now = time.monotonic()
+        if self.part_file_at is None:
+            if os.path.exists(self.part):
+                self.part_file_at = now
+            return
+        try:
+            started = b'Output #0' in Path(self.part_log).read_bytes()
+        except OSError:
+            started = False
+        if started or _size(self.part):
+            self.clock.start((now - self.part_file_at) / 2)
 
     def restore_part(self):
         code = self.process.returncode
@@ -1198,8 +1223,7 @@ class ScreenRecorder(QObject):
                 self.update_follow(now)
         if not self.recording:
             return
-        if self.process and not self.clock.started and os.path.exists(self.part):
-            self.clock.start()
+        self.update_clock()
         if now >= self.next_status:
             self.next_status = now + 0.5
             self.bytes = self.done_bytes + (_size(self.part) if self.process else 0)
@@ -1211,10 +1235,17 @@ class ScreenRecorder(QObject):
             return
         if not self.controller.confirm_record_space() or not self.frame or self.recording:
             return
-        self.base = logic.screen_capture_base(str(self.folder()), datetime.now(), os.path.exists)
+        clock = logic.RecordClock()
+        clock.request()
+        try:
+            folder = str(self.folder())
+        except OSError as error:
+            self.notify(f'Could not start the screen recording: {error}', 'warning')
+            return
+        self.base = logic.screen_capture_base(folder, datetime.now(), os.path.exists)
         self.parts = []
         self.failures.clear()
-        self.clock = logic.RecordClock()
+        self.clock = clock
         self.bytes = 0
         self.done_bytes = 0
         for old in self.paths.logs.glob('screen-record-part*.log') if self.paths.logs.is_dir() else []:

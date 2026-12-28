@@ -1,3 +1,8 @@
+#ifdef _WIN32
+# undef _WIN32_WINNT
+# define _WIN32_WINNT 0x0601
+#endif
+
 #include "tick.h"
 
 #include <assert.h>
@@ -52,5 +57,27 @@ sc_tick_now(void) {
     sc_tick secs = SC_TICK_FROM_SEC(counter / frequency);
     sc_tick subsec = SC_TICK_FREQ * (counter % frequency) / frequency;
     return secs + subsec;
+#endif
+}
+
+sc_tick
+sc_tick_uptime(void) {
+#ifdef _WIN32
+    ULONGLONG time;
+    BOOL ok = QueryUnbiasedInterruptTime(&time);
+    assert(ok);
+    (void) ok;
+
+    return SC_TICK_FROM_US(time / 10);
+#elif defined(__APPLE__)
+    struct timespec ts;
+    int ret = clock_gettime(CLOCK_UPTIME_RAW, &ts);
+    if (ret) {
+        abort();
+    }
+
+    return SC_TICK_FROM_SEC(ts.tv_sec) + SC_TICK_FROM_NS(ts.tv_nsec);
+#else
+    return sc_tick_now();
 #endif
 }

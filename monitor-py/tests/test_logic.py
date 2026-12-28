@@ -169,10 +169,55 @@ class RecordClockTest(unittest.TestCase):
         time = [0.0]
         clock = logic.RecordClock(lambda: time[0])
         for action, step, expected in ((clock.start, 3, 3), (clock.start, 2, 5), (clock.stop, 9, 5),
-                                       (clock.commit, 9, 5), (clock.start, 4, 9), (clock.discard, 1, 5)):
+                                       (clock.commit, 9, 5), (clock.start, 4, 9), (clock.discard, 1, 9)):
             action()
             time[0] += step
             self.assertEqual(expected, clock.elapsed())
+
+    def test_runs_from_the_request_and_settles_on_the_recorded_length(self):
+        time = [0.0]
+        clock = logic.RecordClock(lambda: time[0])
+        shown = []
+
+        def run(seconds):
+            for _ in range(round(seconds * 10)):
+                time[0] += 0.1
+                shown.append(clock.elapsed())
+
+        clock.request()
+        run(2)
+        self.assertAlmostEqual(2.0, clock.elapsed())
+        clock.start(0.5)
+        self.assertAlmostEqual(2.0, clock.elapsed())
+        run(3)
+        self.assertAlmostEqual(4.85, clock.elapsed())
+        run(10)
+        self.assertAlmostEqual(14.35, clock.elapsed())
+        clock.stop()
+        clock.commit()
+        run(5)
+        self.assertAlmostEqual(14.35, clock.elapsed())
+        clock.request()
+        run(1)
+        clock.start()
+        run(1)
+        self.assertAlmostEqual(16.3, clock.elapsed())
+        run(36)
+        self.assertAlmostEqual(50.5, clock.elapsed())
+        clock.stop()
+        clock.commit()
+        self.assertAlmostEqual(50.5, clock.elapsed())
+        self.assertEqual(sorted(shown), shown)
+
+    def test_waiting_time_is_limited(self):
+        time = [0.0]
+        clock = logic.RecordClock(lambda: time[0])
+        clock.request()
+        time[0] = 90.0
+        self.assertEqual(clock.MAX_LEAD, clock.elapsed())
+        clock.stop()
+        time[0] = 120.0
+        self.assertEqual(clock.MAX_LEAD, clock.elapsed())
 
 
 class RunHiddenTest(unittest.TestCase):
@@ -736,6 +781,26 @@ class ScreenRecordTest(unittest.TestCase):
         self.assertEqual(logic.format_bytes(3 << 20), '3.0 MB')
 
 
+class ScreenBarTest(unittest.TestCase):
+    def test_every_time_update_reaches_the_bar(self):
+        with mock.patch.dict(os.environ, {'QT_QPA_PLATFORM': 'offscreen'}):
+            try:
+                from PySide6.QtWidgets import QApplication
+                from scrcpy_monitor import screenrec
+            except ImportError:
+                self.skipTest('PySide6 is not available')
+            app = QApplication.instance() or QApplication([])
+        frame = screenrec.Frame(True, mode_text='All screens')
+        frame.set_state(True, False)
+        for elapsed, size in (('00:00:01', '100 KB'), ('00:00:02', '100 KB'), ('00:00:03', '200 KB'),
+                              ('00:00:04', '1.2 MB'), ('00:00:05', '')):
+            frame.set_status(elapsed, size)
+            texts = {button['id']: button['text'] for button in frame.toolbar.buttons}
+            self.assertEqual((elapsed, size), (texts['time'], texts['bytes']))
+        frame.toolbar.deleteLater()
+        app.processEvents()
+
+
 class DiskSpaceTest(unittest.TestCase):
     def test_disk_level(self):
         self.assertEqual(logic.disk_level(-1), 'unknown')
@@ -1068,6 +1133,20 @@ class SessionEndTest(unittest.TestCase):
             video.write(b'x' * 2048)
         try:
             self.assertTrue(engine.test_video_file(video.name))
+        finally:
+            os.unlink(video.name)
+
+    def test_interrupted_recording_is_kept_only_with_readable_video(self):
+        from unittest import mock
+        from scrcpy_monitor import engine as engine_module
+        engine, _ = self.stop(False)
+        engine.session_ending = False
+        with tempfile.NamedTemporaryFile(delete=False) as video:
+            video.write(b'x' * 2048)
+        try:
+            for outputs, expected in ((['N/A\n', '3901\n'], True), (['N/A\n', ''], False), ([''], False)):
+                with mock.patch.object(engine_module, 'run_hidden', side_effect=outputs):
+                    self.assertEqual(expected, engine.test_video_file(video.name), outputs)
         finally:
             os.unlink(video.name)
 

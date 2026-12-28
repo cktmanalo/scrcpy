@@ -566,6 +566,10 @@ class Engine:
             return True
         output = run_hidden([self.tools.ffprobe, '-v', 'error', '-show_entries', 'format=duration', '-of',
                              'default=nw=1:nk=1', str(path)], 30).strip()
+        if output == 'N/A':
+            return bool(run_hidden([self.tools.ffprobe, '-v', 'error', '-select_streams', 'v:0', '-read_intervals',
+                                    '%+#1', '-show_entries', 'packet=size', '-of', 'default=nw=1:nk=1', str(path)],
+                                   30).strip())
         try:
             return float(output) > 0
         except ValueError:
@@ -798,6 +802,7 @@ class Engine:
         session.recording = True
         session.recording_started_at = datetime.now()
         session.record_clock = logic.RecordClock()
+        session.record_clock.request()
         session.recording_base = None
         session.parts = []
         session.recorder_failures = 0
@@ -809,6 +814,7 @@ class Engine:
             except OSError:
                 pass
         self.notify(f'Recording requested for {session.title}.')
+        self.post_tick()
 
     def start_recorder_part(self, session):
         if not session.recording_base:
@@ -892,6 +898,7 @@ class Engine:
         except OSError:
             pass
         session.record_clock.discard()
+        session.record_clock.request()
         session.part_start_pending = False
 
     def update_recorder(self, session, devices, ready):
@@ -962,6 +969,8 @@ class Engine:
             session.recorder_failures += 1
             session.next_record_attempt = now + timedelta(seconds=5 * session.recorder_failures)
             log(f'[{session.serial}] Failed to start recorder: {error}')
+            if session.recorder_failures == 1:
+                self.notify(f'Could not start recording {session.title}; trying again. {error}', 'warning')
 
     def stop_recording(self, session):
         if not session.recording:
@@ -1186,6 +1195,7 @@ class Engine:
     def start_combined_recording(self, serials):
         group = {'requested_at': datetime.now(), 'members': [], 'finished': False, 'area': self.last_arrange_area,
                  'clock': logic.RecordClock()}
+        group['clock'].request()
         started = []
         candidates = [self.sessions[s] for s in serials if s in self.sessions]
         for session in sorted(candidates, key=lambda s: s.title.lower()):
