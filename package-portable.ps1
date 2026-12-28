@@ -69,7 +69,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $AdbDir 'adb.exe') -PathType Leaf)) 
 $version = (& git -C $root describe --tags --first-parent --match 'v[0-9]*' --always --dirty 2>$null)
 if (-not $version) { $version = Get-Date -Format 'yyyyMMdd' }
 $tag = "qa-$version"
-$displayVersion = if ($version -match '^v?(\d+(?:\.\d+)+)(?:-(\d+)-g[0-9a-f]+)?(?:-dirty)?$') { '{0}.{1}' -f $Matches[1], $(if ($Matches[2]) { $Matches[2] } else { '0' }) } else { $version }
+$displayVersion = if ($version -match '^v?(\d+(?:\.\d+)+)(?:-(\d+)-g[0-9a-f]+)?(?:-dirty)?$') { '{0}{1}.{2}' -f $Matches[1], $(if ($Matches[1].Split('.').Count -eq 2) { '.0' }), $(if ($Matches[2]) { $Matches[2] } else { '0' }) } else { $version }
 
 if ($Publish) {
     if ($NoZip) { throw '-Publish needs the ZIP; remove -NoZip.' }

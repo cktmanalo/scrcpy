@@ -93,7 +93,10 @@ def display_version(tag):
     tag = tag or ''
     match = _VERSION_TAG.match(tag)
     if match:
-        return f'{match.group(1)}.{match.group(2) or "0"}'
+        base = match.group(1)
+        if base.count('.') == 1:
+            base += '.0'
+        return f'{base}.{match.group(2) or "0"}'
     return re.sub(r'^qa-', '', tag)
 
 

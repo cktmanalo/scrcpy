@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to build and upload to (e.g. qa-v5.0.1-11-g1234abcd)'
+        description: 'Release tag to build and upload to (e.g. qa-v5.0.2)'
         required: true
       upload:
         description: 'Upload the packages to the release'
@@ -63,7 +63,16 @@ jobs:
           ref: ${{ env.TAG }}
 
       - name: Install dependencies
+        if: ${{ matrix.arch != 'x86_64' }}
         run: brew install meson nasm libiconv zlib automake autoconf libtool || true
+
+      - name: Install dependencies (Intel)
+        if: ${{ matrix.arch == 'x86_64' }}
+        run: |
+          pipx install meson
+          pipx install ninja
+          echo "$(pipx environment --value PIPX_BIN_DIR)" >> "$GITHUB_PATH"
+          brew install nasm libiconv zlib automake autoconf libtool || true
 
       - name: Build scrcpy
         env:

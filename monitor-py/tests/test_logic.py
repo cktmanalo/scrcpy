@@ -261,7 +261,9 @@ class DisplayVersionTest(unittest.TestCase):
         self.assertEqual(logic.display_version('qa-v5.0.1-11-gabc1234-dirty'), '5.0.1.11')
         self.assertEqual(logic.display_version('v5.0.1'), '5.0.1.0')
         self.assertEqual(logic.display_version('qa-v5.0.1'), '5.0.1.0')
-        self.assertEqual(logic.display_version('5.0'), '5.0.0')
+        self.assertEqual(logic.display_version('qa-v5.2-23-gabc1234'), '5.2.0.23')
+        self.assertEqual(logic.display_version('v5.2'), '5.2.0.0')
+        self.assertEqual(logic.display_version('5.0'), '5.0.0.0')
         self.assertEqual(logic.display_version('qa-abc1234'), 'abc1234')
         self.assertEqual(logic.display_version(''), '')
 
@@ -277,6 +279,8 @@ class DisplayVersionTest(unittest.TestCase):
     def test_newer_version(self):
         self.assertTrue(logic.is_newer_version('qa-v5.0.1-12-gdef5678', 'qa-v5.0.1-11-gabc1234'))
         self.assertTrue(logic.is_newer_version('qa-v5.0.2', 'qa-v5.0.1-11-gabc1234'))
+        self.assertTrue(logic.is_newer_version('qa-v5.2-23-gdef5678', 'qa-v5.0.1-15-gabc1234'))
+        self.assertTrue(logic.is_newer_version('qa-v5.2.1-3-gdef5678', 'qa-v5.2-23-gabc1234'))
         self.assertTrue(logic.is_newer_version('qa-v5.0.1-11-gabc1234', 'qa-v5.0.1-2-gabc1234'))
         self.assertFalse(logic.is_newer_version('qa-v5.0.1-10-gdef5678', 'qa-v5.0.1-11-gabc1234'))
         self.assertFalse(logic.is_newer_version('qa-v5.0.1-11-gdef5678', 'qa-v5.0.1-11-gabc1234-dirty'))

@@ -6232,8 +6232,10 @@ function Test-ReleaseInRepo($Release) {
 
 function Get-DisplayVersion([string]$Tag) {
     if ($Tag -match '^(?:qa-)?v?(\d+(?:\.\d+)+)(?:-(\d+)-g[0-9a-f]+)?(?:-dirty)?$') {
+        $base = $Matches[1]
         $build = if ($Matches[2]) { $Matches[2] } else { '0' }
-        return "$($Matches[1]).$build"
+        if ($base.Split('.').Count -eq 2) { $base += '.0' }
+        return "$base.$build"
     }
     $Tag -replace '^qa-', ''
 }
