@@ -539,8 +539,12 @@ run_session(struct scrcpy_options *options, struct sc_reconnect *rc) {
 
     if (options->audio_playback) {
         if (!SDL_Init(SDL_INIT_AUDIO)) {
-            LOGE("Could not initialize SDL audio: %s", SDL_GetError());
-            goto end;
+            if (options->require_audio) {
+                LOGE("Could not initialize SDL audio: %s", SDL_GetError());
+                goto end;
+            }
+
+            LOGW("Could not initialize SDL audio: %s", SDL_GetError());
         }
     }
 
@@ -949,7 +953,8 @@ aoa_complete:
 
     if (options->audio_playback) {
         sc_audio_player_init(&s->audio_player, options->audio_buffer,
-                             options->audio_output_buffer);
+                             options->audio_output_buffer,
+                             options->require_audio);
         sc_frame_source_add_sink(&s->audio_decoder.frame_source,
                                  &s->audio_player.frame_sink);
     }

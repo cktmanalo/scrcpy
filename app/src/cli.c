@@ -875,8 +875,9 @@ static const struct sc_option options[] = {
         .longopt_id = OPT_REQUIRE_AUDIO,
         .longopt = "require-audio",
         .text = "By default, scrcpy mirrors only the video when audio capture "
-                "fails on the device. This option makes scrcpy fail if audio "
-                "is enabled but does not work."
+                "fails on the device or no audio output is available on the "
+                "computer. This option makes scrcpy fail if audio is enabled "
+                "but does not work."
     },
     {
         .shortopt = 's',

@@ -43,8 +43,32 @@ sc_audio_player_frame_sink_push(struct sc_frame_sink *sink,
                                 const AVFrame *frame) {
     struct sc_audio_player *ap = DOWNCAST(sink);
 
+    if (!ap->stream) {
+        return SC_SINK_OK;
+    }
+
     bool ok = sc_audio_regulator_push(&ap->audioreg, frame);
     return ok ? SC_SINK_OK : SC_SINK_KO;
+}
+
+static bool
+sc_audio_player_handle_device_error(struct sc_audio_player *ap,
+                                    const char *action) {
+    if (ap->required) {
+        LOGE("Could not %s audio device: %s", action, SDL_GetError());
+    } else {
+        LOGW("Could not %s audio device, playback disabled: %s", action,
+             SDL_GetError());
+    }
+
+    if (ap->stream) {
+        SDL_DestroyAudioStream(ap->stream);
+        ap->stream = NULL;
+    }
+    free(ap->aout_buffer);
+    sc_audio_regulator_destroy(&ap->audioreg);
+
+    return !ap->required;
 }
 
 static bool
@@ -107,10 +131,7 @@ sc_audio_player_frame_sink_open(struct sc_frame_sink *sink,
                                            &spec,
                                            sc_audio_player_stream_callback, ap);
     if (!ap->stream) {
-        LOGE("Could not open audio device: %s", SDL_GetError());
-        free(ap->aout_buffer);
-        sc_audio_regulator_destroy(&ap->audioreg);
-        return false;
+        return sc_audio_player_handle_device_error(ap, "open");
     }
 
     ap->device = SDL_GetAudioStreamDevice(ap->stream);
@@ -118,11 +139,7 @@ sc_audio_player_frame_sink_open(struct sc_frame_sink *sink,
 
     ok = SDL_ResumeAudioDevice(ap->device);
     if (!ok) {
-        LOGE("Could not resume audio device: %s", SDL_GetError());
-        SDL_DestroyAudioStream(ap->stream);
-        free(ap->aout_buffer);
-        sc_audio_regulator_destroy(&ap->audioreg);
-        return false;
+        return sc_audio_player_handle_device_error(ap, "resume");
     }
 
     return true;
@@ -132,7 +149,10 @@ static void
 sc_audio_player_frame_sink_close(struct sc_frame_sink *sink) {
     struct sc_audio_player *ap = DOWNCAST(sink);
 
-    assert(ap->stream);
+    if (!ap->stream) {
+        return;
+    }
+
     assert(ap->device);
     SDL_PauseAudioDevice(ap->device);
 
@@ -146,9 +166,10 @@ sc_audio_player_frame_sink_close(struct sc_frame_sink *sink) {
 
 void
 sc_audio_player_init(struct sc_audio_player *ap, sc_tick target_buffering,
-                     sc_tick output_buffer_duration) {
+                     sc_tick output_buffer_duration, bool required) {
     ap->target_buffering_delay = target_buffering;
     ap->output_buffer_duration = output_buffer_duration;
+    ap->required = required;
 
     static const struct sc_frame_sink_ops ops = {
         .open = sc_audio_player_frame_sink_open,
