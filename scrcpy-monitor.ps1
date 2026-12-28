@@ -2615,19 +2615,21 @@ function Show-About {
     $details = New-Object System.Windows.Forms.Label
     $details.AutoSize = $true
     $details.MaximumSize = New-Object System.Drawing.Size(480, 0)
-    $details.Margin = New-Object System.Windows.Forms.Padding(3, 6, 3, 6)
+    $details.Margin = New-Object System.Windows.Forms.Padding(0)
     $details.Text = "Version: $version`nMirroring engine: $engine`nAuthor: $script:Author`n`n" +
         "Mirrors one or more Android devices in separate windows arranged without overlapping, keeps each window open while its device restarts or reconnects, and records the screens.`n`n" +
         "- Detects devices connected over USB or Wi-Fi and shows the connection type of each.`n" +
         "- A restarting device stays in the list as Device restarting; a device that is turned off or unplugged is removed.`n" +
+        "- A device that adb does not list for a moment stays in the list as Reconnecting... for up to 30 seconds with its window and recording, and Wi-Fi devices are connected again automatically.`n" +
         "- Closing a window or Stop and close removes the device from the list; Refresh shows it again and finds devices on the local Wi-Fi network (ports 5555, 5037 and any port you connected with).`n" +
         "- Connect a Wi-Fi device by IP address and port, disconnect it or reconnect it later; Wi-Fi devices are remembered.`n" +
         "- A device connected over both USB and Wi-Fi is mirrored over USB; the Wi-Fi connection is kept on standby.`n" +
         "- Switch a device between USB and Wi-Fi; the old entry is removed, and if the switch fails the previous connection is restored.`n" +
         "- Device windows open centered without overlapping, at 100% when they fit, and are arranged again when a window opens or closes (Window > Arrange windows).`n" +
         "- Record per device or all devices from the window button (Alt+E), this panel or the tray icon; recordings continue across restarts and are saved as one MP4 per device with the device name as a header above the screen.`n" +
+        "- The recording time starts when you start a recording, updates every second and stops while it is paused or the device is disconnected (the time of a combined recording keeps running); a screen that does not change is recorded until you stop.`n" +
         "- Record combined also joins the recordings of the selected devices into one video laid out like the arranged device windows, with each device name above its screen; each device keeps its real size and proportions.`n" +
-        "- Screen recording (Recording menu or tray icon) records the desktop: a movable, resizable rectangle, a selected area, one or all screens (listed from the screens connected to this computer), a window or the area around the mouse, with pause and screenshots (F12 record, Shift+F12 pause, F11 screenshot).`n" +
+        "- Screen recording (Recording menu or tray icon) records the desktop: a movable, resizable rectangle, a selected area, one or all screens (listed from the screens connected to this computer), a window or the area around the mouse, with pause and screenshots (F12 record, Shift+F12 pause, F11 screenshot); an interrupted recording keeps the part recorded before it.`n" +
         "- Snip (Win+Shift+S, Print Screen, Recording > Snip or the tray icon) captures an area, a window, a screen or all screens like the Snipping Tool, copies it to the clipboard, saves it as PNG or JPEG and opens a markup editor (pen, highlighter, rectangle, arrow, eraser, crop, undo, copy, save as).`n" +
         "- The status bar shows the recordings folder and its free space; recordings have no time limit and are stopped and saved automatically when the disk is almost full.`n" +
         "- Device logs (Logs menu, Start device logs or the tray icon) save each device's logcat in the Android Studio Logcat format to a text file, one folder per device, with a copy per checked app (Logs > Choose apps for per-app logs..., which lists PA and PIA first, then the open, running and installed apps, none checked by default) in a subfolder named after the app package; logging continues across restarts and reconnections in the same file.`n" +
@@ -2636,7 +2638,14 @@ function Show-About {
         "- Ctrl+Alt+M opens the tray menu at the mouse pointer from any application (also Window > Show tray menu).`n" +
         "- Checks for updates at startup (Help > Check for updates automatically) or on request; the portable version updates itself.`n`n" +
         'Built on scrcpy by Genymobile (Apache License 2.0).'
-    $layout.Controls.Add($details)
+    $area = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+    $textSize = $details.GetPreferredSize((New-Object System.Drawing.Size(480, 0)))
+    $scroll = New-Object System.Windows.Forms.Panel
+    $scroll.AutoScroll = $true
+    $scroll.Margin = New-Object System.Windows.Forms.Padding(3, 6, 3, 6)
+    $scroll.Size = New-Object System.Drawing.Size((484 + [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth), [Math]::Min($textSize.Height + 4, [Math]::Max(160, [Math]::Min(560, $area.Height - 260))))
+    $scroll.Controls.Add($details)
+    $layout.Controls.Add($scroll)
 
     $link = New-Object System.Windows.Forms.LinkLabel
     $link.Text = "https://github.com/$repo"
@@ -2668,6 +2677,12 @@ function Show-About {
     }
     $layout.Controls.Add($buttons)
 
+    $history = New-Object System.Windows.Forms.Button
+    $history.Text = 'Version history'
+    $history.AutoSize = $true
+    $history.add_Click({ Invoke-Safely { Show-Guide 'history' } })
+    $buttons.Controls.Add($history)
+
     $ok = New-Object System.Windows.Forms.Button
     $ok.Text = 'OK'
     $ok.add_Click({ param($sender, $e) $sender.FindForm().Close() })
@@ -2682,14 +2697,26 @@ function Show-About {
     $form.Activate()
 }
 
-function Show-Guide {
+function Show-GuideAnchor($Browser) {
+    if (-not $Browser.Tag -or -not $Browser.Document) { return }
+    $element = $Browser.Document.GetElementById($Browser.Tag)
+    if ($element) {
+        $element.ScrollIntoView($true)
+        $Browser.Tag = $null
+    }
+}
+
+function Show-Guide([string]$Anchor = '') {
+    $name = 'scrcpy-monitor-guide.html'
+    $path = Join-Path $RepoRoot $name
     if ($script:Guide -and -not $script:Guide.IsDisposed) {
         $script:Guide.WindowState = [System.Windows.Forms.FormWindowState]::Normal
+        $browser = $script:Guide.Controls[0]
+        $browser.Tag = $Anchor
+        if ($browser.ReadyState -eq [System.Windows.Forms.WebBrowserReadyState]::Complete) { Show-GuideAnchor $browser }
         $script:Guide.Activate()
         return
     }
-    $name = 'scrcpy-monitor-guide.html'
-    $path = Join-Path $RepoRoot $name
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
         [void](Show-Message "The user guide ($name) was not found in $RepoRoot." 'OK' 'Warning')
         return
@@ -2708,6 +2735,8 @@ function Show-Guide {
     $browser.AllowWebBrowserDrop = $false
     $browser.ScriptErrorsSuppressed = $true
     $browser.IsWebBrowserContextMenuEnabled = $false
+    $browser.Tag = $Anchor
+    $browser.add_DocumentCompleted({ param($sender, $e) Show-GuideAnchor $sender })
     $browser.add_Navigating({
         param($sender, $e)
         if ($e.Url.Scheme -in @('http', 'https', 'mailto')) {

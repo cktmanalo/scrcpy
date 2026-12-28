@@ -7,7 +7,7 @@
     ffmpeg/ffprobe (to join recordings), adb, the monitor scripts and a README into
     dist\scrcpy-monitor-portable-<version>\ and zips it.
 
-    The package checks -UpdateRepo for new releases. -Publish uploads the ZIP as the latest GitHub release of
+    The package checks -UpdateRepo for new releases. -Publish uploads the ZIP and both user guides as the latest GitHub release of
     -UpdateRepo (tag qa-<version>), so every installed package offers to update itself. Publishing needs a
     clean working tree, HEAD pushed to origin and the GitHub CLI (gh) signed in.
 
@@ -145,7 +145,7 @@ windows without overlapping, and record the screen (recordings continue across d
 Record combined joins several devices into one video that keeps the proportions of each device).
 
 See Help > "User guide" in the control panel (scrcpy-monitor-guide.html) or scrcpy-monitor-guide.docx
-in this folder for the full how-to guide.
+in this folder for the full how-to guide. "About" > "Version history" lists the changes of each version.
 
 SETUP (once)
   1. Extract the whole ZIP to a folder of your choice (for example C:\Tools\scrcpy-monitor).
@@ -195,7 +195,10 @@ RECORD
     Recording > "Start all" and "Stop all".
   - Or right-click the tray icon.
   If the device restarts while recording, the recording continues automatically; the parts are
-  joined into a single MP4 when the recording stops. Each saved recording has a header with the
+  joined into a single MP4 when the recording stops. The recording time starts when you start the
+  recording, updates every second and stops while the monitor waits for a disconnected device; it can
+  be a few seconds longer than the video, because the device takes a few seconds to send the first
+  picture. A screen that does not change is recorded until you stop. Each saved recording has a header with the
   device name above the screen, added with ffmpeg a few seconds after you stop (the status bar shows
   "Adding device name header to <n> recording(s)..."). If it cannot be added, the recording is kept
   without it.
@@ -211,9 +214,10 @@ RECORD COMBINED
   are also joined into one video laid out like the arranged device windows (at most 2560x1440):
     <Recordings folder>\Combined\Screen_Recording_Combined_<yyyyMMdd_HHmmss>.mp4
   Each screen has a header with its device name. Every device keeps its own proportions and relative size:
-  a smaller screen (for example P630) is not stretched to match the others. A device that stops early or   restarts shows the gray background
-    under its header until the others stop. The combined video has no audio, and devices are synchronized to about one second. Exit waits up to 2 minutes for
-  the combined video; if it is not finished by then, it is cancelled.
+  a smaller screen (for example P630) is not stretched to match the others. A device that stops early or
+  restarts shows the gray background under its header until the others stop. The combined video has no
+  audio, and devices are synchronized to about one second. Exit waits up to 2 minutes for the combined
+  video; if it is not finished by then, it is cancelled.
 
 SCREEN RECORDING
   Recording > "Screen recording" in the control panel (or "Screen recording" in the tray menu) records
@@ -223,6 +227,8 @@ SCREEN RECORDING
   the recording follows it) or "Around mouse". Only the first two show a frame; the others show only the
   toolbar. The toolbar records, pauses, takes screenshots and opens the folder.
   Hotkeys from any application: F12 start/stop, Shift+F12 pause/resume, F11 screenshot.
+  The recording time starts when you start the recording, updates every second and stops on pause. If
+  the recording is interrupted by an error, the part recorded before it is saved.
   The frame and toolbar are not recorded. Files are saved as:
     <Recordings folder>\Screen Recordings\Screen_Capture_<yyyyMMdd_HHmmss>.mp4
     <Recordings folder>\Screen Recordings\Screenshot_<yyyyMMdd_HHmmss_fff>.png
@@ -269,6 +275,8 @@ DEVICE LOGS
 
 DEVICE LIST
   A restarting device stays in the list as "Device restarting" and reconnects in the same window.
+  A device that adb does not list for a moment shows "Reconnecting...": its window and any recording
+  are kept, and Wi-Fi devices are connected again automatically.
   A device that is turned off is removed; one that is unplugged or drops off Wi-Fi is removed after
   30 seconds (not while recording). A restart started with "adb reboot" is not detected, so that
   device is removed and reappears when it is back.
@@ -288,6 +296,8 @@ UPDATES
   skip the startup check. Your settings are kept.
 
 TROUBLESHOOTING
+  - Status "Reconnecting...": wait up to 30 seconds. If the device is not back, check the cable or the
+    Wi-Fi network, then click "Refresh".
   - No device listed: check the USB cable and USB debugging authorization ("adb.exe devices" in this
     folder lists the devices).
   - Status "Allow USB debugging on device": unlock the device and tap "Allow" on the USB
@@ -320,7 +330,7 @@ if ($Publish) {
     Set-Content -LiteralPath $notesFile -Value $text -Encoding UTF8
     try {
         Write-Host "Publishing $tag to $UpdateRepo..."
-        & gh release create $tag $zip (Join-Path $root 'scrcpy-monitor-guide.docx') --repo $UpdateRepo --target $head --title "scrcpy monitor $displayVersion" --notes-file $notesFile --latest
+        & gh release create $tag $zip (Join-Path $root 'scrcpy-monitor-guide.docx') (Join-Path $root 'scrcpy-monitor-guide-macos-linux.docx') --repo $UpdateRepo --target $head --title "scrcpy monitor $displayVersion" --notes-file $notesFile --latest
         if ($LASTEXITCODE) { throw "gh release create failed ($LASTEXITCODE)." }
     } finally {
         Remove-Item -LiteralPath $notesFile -Force -ErrorAction SilentlyContinue

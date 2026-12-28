@@ -6,10 +6,10 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QBrush, QColor, QCursor, QDesktopServices, QFont, QIcon, QKeySequence, QPalette
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QFileDialog, QHBoxLayout,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout,
                                QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QMenuBar,
-                               QMessageBox, QPushButton, QStatusBar, QStyle, QSystemTrayIcon, QTextBrowser,
-                               QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+                               QMessageBox, QPushButton, QScrollArea, QStatusBar, QStyle, QSystemTrayIcon,
+                               QTextBrowser, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from . import logic, screenrec, snip, updater
 from .system import (IS_LINUX, IS_MAC, IS_WINDOWS, SOURCE_DIR, find_resource, get_setting, log, mac_session_ending,
@@ -131,7 +131,7 @@ class LogAppsDialog(QDialog):
 
 
 class AboutDialog(QDialog):
-    def __init__(self, version, engine_text, repo):
+    def __init__(self, version, engine_text, repo, show_history):
         super().__init__(None)
         self.setWindowTitle('About Scrcpy Monitor')
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -152,6 +152,8 @@ class AboutDialog(QDialog):
             '- Detects devices connected over USB or Wi-Fi and shows the connection type of each.\n'
             '- A restarting device stays in the list as Device restarting; a device that is turned off or unplugged '
             'is removed.\n'
+            '- A device that adb does not list for a moment stays in the list as Reconnecting... for up to 30 seconds '
+            'with its window and recording, and Wi-Fi devices are connected again automatically.\n'
             '- Closing a window or Stop and close removes the device from the list; Refresh shows it again and finds '
             'devices on the local Wi-Fi network (ports 5555, 5037 and any port you connected with).\n'
             '- Connect a Wi-Fi device by IP address and port, disconnect it or reconnect it later; Wi-Fi devices are '
@@ -166,11 +168,15 @@ class AboutDialog(QDialog):
             f'- Record per device or all devices from the window button ({shortcut}), this panel or the tray icon; '
             'recordings continue across restarts and are saved as one MP4 per device with the device name as a header '
             'above the screen.\n'
+            '- The recording time starts when you start a recording, updates every second and stops while it is '
+            'paused or the device is disconnected (the time of a combined recording keeps running); a screen that '
+            'does not change is recorded until you stop.\n'
             '- Record combined also joins the recordings of the selected devices into one video laid out like the '
             'arranged device windows, with each device name above its screen; each device keeps its real size and proportions.\n'
             '- Screen recording (Recording menu or tray icon) records the desktop: a movable, resizable rectangle, a '
             'selected area, one or all screens (listed from the screens connected to this computer), a window or the '
-            'area around the mouse, with pause and screenshots (F12 record, Shift+F12 pause, F11 screenshot).\n'
+            'area around the mouse, with pause and screenshots (F12 record, Shift+F12 pause, F11 screenshot); an '
+            'interrupted recording keeps the part recorded before it.\n'
             f'- Snip ({snip.KEY_TEXT}, Recording > Snip or the tray icon) captures an area, a window, a screen or all '
             'screens like the Snipping Tool, copies it to the clipboard, saves it as PNG or JPEG and opens a markup '
             'editor (pen, highlighter, rectangle, arrow, eraser, crop, undo, copy, save as).\n'
@@ -196,17 +202,31 @@ class AboutDialog(QDialog):
             'Built on scrcpy by Genymobile (Apache License 2.0).')
         details.setWordWrap(True)
         details.setFixedWidth(480)
-        layout.addWidget(details)
+        details.setFixedHeight(details.heightForWidth(480))
+        scroll = QScrollArea()
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(details)
+        screen = QApplication.primaryScreen()
+        limit = min(560, screen.availableGeometry().height() - 260) if screen else 560
+        scroll.setFixedSize(484 + scroll.verticalScrollBar().sizeHint().width(),
+                            min(details.height(), max(160, limit)))
+        layout.addWidget(scroll)
         link = QLabel(f'<a href="https://github.com/{repo}">https://github.com/{repo}</a>')
         link.setOpenExternalLinks(True)
         layout.addWidget(link)
         row = QHBoxLayout()
         row.addStretch(1)
+        history = QPushButton('Version history')
+        history.setAutoDefault(False)
+        history.clicked.connect(safely(lambda *_: show_history()))
+        row.addWidget(history)
         ok = QPushButton('OK')
         ok.setDefault(True)
         ok.clicked.connect(self.close)
         row.addWidget(ok)
         layout.addLayout(row)
+        ok.setFocus()
         self.setFixedSize(self.sizeHint())
 
 
@@ -235,6 +255,7 @@ class GuideDialog(QDialog):
         browser.setOpenExternalLinks(True)
         browser.setSource(QUrl.fromLocalFile(str(path)))
         layout.addWidget(browser)
+        self.browser = browser
         self.setMinimumSize(480, 360)
         screen = QApplication.primaryScreen()
         area = screen.availableGeometry() if screen else None
@@ -243,6 +264,13 @@ class GuideDialog(QDialog):
             width = min(width, int(area.width() * 0.8))
             height = min(height, int(area.height() * 0.85))
         self.resize(width, height)
+
+    def show_anchor(self, anchor):
+        if anchor:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(lambda: (self.browser.scrollToAnchor(anchor), timer.deleteLater()))
+            timer.start(0)
 
 
 class DeviceItem(QTreeWidgetItem):
@@ -1198,18 +1226,20 @@ class Controller(QObject):
             return
         version = self.version.display if self.version.enabled else 'development build'
         scrcpy = self.engine.scrcpy_version
-        self.about = AboutDialog(version, f'scrcpy {scrcpy}' if scrcpy else 'scrcpy', self.version.repo)
+        self.about = AboutDialog(version, f'scrcpy {scrcpy}' if scrcpy else 'scrcpy', self.version.repo,
+                                 lambda: self.show_guide('history'))
         self.about.setWindowIcon(self.icon)
         self.about.destroyed.connect(lambda *_: setattr(self, 'about', None))
         self.about.show()
         self.about.raise_()
         self.about.activateWindow()
 
-    def show_guide(self):
+    def show_guide(self, anchor=''):
         if self.guide is not None:
             self.guide.showNormal()
             self.guide.raise_()
             self.guide.activateWindow()
+            self.guide.show_anchor(anchor)
             return
         path = guide_path()
         if path is None:
@@ -1221,6 +1251,7 @@ class Controller(QObject):
         self.guide.show()
         self.guide.raise_()
         self.guide.activateWindow()
+        self.guide.show_anchor(anchor)
 
     def handle_request(self, command, serials):
         if command == 'start-recording':
