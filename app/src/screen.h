@@ -97,6 +97,7 @@ struct sc_screen {
     // rectangle of the content (excluding black borders)
     struct SDL_FRect rect;
     bool window_shown;
+    bool frame_displayed;
 
     // only accessed from the thread calling sc_frame_sink_ops functions
     struct sc_stream_session current_session;

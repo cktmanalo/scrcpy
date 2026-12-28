@@ -1059,7 +1059,7 @@ aoa_complete:
     // Reconnect only to a device which has actually been mirrored, so that
     // a persistent error does not retry forever
     if (options->reconnect && !rc->serial
-            && (!options->video_playback || s->screen.window_shown)) {
+            && (!options->video_playback || s->screen.frame_displayed)) {
         rc->serial = strdup(serial);
         if (!rc->serial) {
             LOG_OOM();

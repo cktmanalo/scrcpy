@@ -547,6 +547,7 @@ sc_screen_init(struct sc_screen *screen,
 
     screen->resize_pending = false;
     screen->window_shown = false;
+    screen->frame_displayed = false;
     screen->paused = false;
     screen->resume_frame = NULL;
     screen->orientation = SC_ORIENTATION_0;
@@ -1333,6 +1334,7 @@ sc_screen_handle_event(struct sc_screen *screen, const SDL_Event *event) {
                 LOGE("Frame update failed");
                 return false;
             }
+            screen->frame_displayed = true;
             return true;
         }
         case SDL_EVENT_WINDOW_EXPOSED:
