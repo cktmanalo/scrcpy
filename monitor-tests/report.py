@@ -59,10 +59,13 @@ def main():
     results, steps = load(args.results)
     needs = json.loads(args.jobs)
     jobs = {name: job['result'] for name, job in needs.items()}
-    for name in [n for n in jobs if n.endswith('-retry')]:
-        second = jobs.pop(name)
-        if second != 'skipped' and not needs[name[:-6]]['outputs'].get('started'):
-            jobs[name[:-6]] = second
+    started = {name: job['outputs'].get('started') for name, job in needs.items()}
+    for name in sorted(n for n in jobs if '-retry' in n):
+        first = name.split('-retry')[0]
+        result = jobs.pop(name)
+        if result != 'skipped' and not started[first]:
+            jobs[first] = result
+            started[first] = started[name]
     known = {(p, item['id']): item['issue'] for item in json.loads((HERE / 'known-issues.json').read_text(encoding='utf-8'))
              for p in item.get('platforms', COLUMNS)}
     run_url = '{GITHUB_SERVER_URL}/{GITHUB_REPOSITORY}/actions/runs/{GITHUB_RUN_ID}'.format_map(os.environ) \
@@ -127,7 +130,7 @@ def main():
     summary = book['Summary']
     for cell, value in {'B3': args.version, 'B4': args.branch, 'B5': args.commit, 'B6': 'Monitor release tests pipeline',
                         'B7': time.strftime('%Y-%m-%d'), 'B8': 'GitHub runner windows-latest',
-                        'B9': 'GitHub runners macos-latest and macos-15-intel', 'B10': 'GitHub runner ubuntu-22.04, openbox, X11',
+                        'B9': 'GitHub runners with macOS 15 or 26, Apple silicon or Intel', 'B10': 'GitHub runner ubuntu-22.04, openbox, X11',
                         'B11': 'Simulated P630, T650p and V660p', 'A13': run_url,
                         'B22': 'Go, after the manual checks' if passed else 'No-go'}.items():
         summary[cell] = value

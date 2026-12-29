@@ -471,18 +471,19 @@ jobs:
     env: &package-macos-env
       VERSION: ${{ needs.source.outputs.version }}
     steps: &package-macos-steps
-      - name: Read the processor type
+      - name: Read the processor type and macOS version
         id: begin
         run: |
           echo "started=true" >> "$GITHUB_OUTPUT"
           echo "ARCH=$(uname -m | sed s/arm64/aarch64/)" >> "$GITHUB_ENV"
+          echo "MACOS=$(sw_vers -productVersion | cut -d. -f1)" >> "$GITHUB_ENV"
 
       - name: Restore an earlier build of this version
         id: cache
         uses: actions/cache@v6
         with:
           path: package
-          key: monitor-macos-${{ runner.arch }}-${{ needs.source.outputs.build }}
+          key: monitor-macos${{ env.MACOS }}-${{ runner.arch }}-${{ needs.source.outputs.build }}
 
       - uses: actions/checkout@v6
         if: steps.cache.outputs.cache-hit != 'true'
@@ -565,6 +566,26 @@ jobs:
     env: *package-macos-env
     steps: *package-macos-steps
 
+  package-macos-retry-2:
+    name: Build and smoke test (macOS, third attempt)
+    needs: [source, build-server, package-macos-retry]
+    if: ${{ !cancelled() && !contains(fromJSON('["success", "skipped"]'), needs.package-macos-retry.result) && !needs.package-macos-retry.outputs.started }}
+    runs-on: macos-26-intel
+    timeout-minutes: 120
+    outputs: *macos-outputs
+    env: *package-macos-env
+    steps: *package-macos-steps
+
+  package-macos-retry-3:
+    name: Build and smoke test (macOS, fourth attempt)
+    needs: [source, build-server, package-macos-retry-2]
+    if: ${{ !cancelled() && !contains(fromJSON('["success", "skipped"]'), needs.package-macos-retry-2.result) && !needs.package-macos-retry-2.outputs.started }}
+    runs-on: macos-15
+    timeout-minutes: 120
+    outputs: *macos-outputs
+    env: *package-macos-env
+    steps: *package-macos-steps
+
   cases-macos:
     name: Unit, sanity and regression tests (macOS)
     needs: source
@@ -634,9 +655,29 @@ jobs:
     env: *cases-macos-env
     steps: *cases-macos-steps
 
+  cases-macos-retry-2:
+    name: Unit, sanity and regression tests (macOS, third attempt)
+    needs: [source, cases-macos-retry]
+    if: ${{ !cancelled() && !contains(fromJSON('["success", "skipped"]'), needs.cases-macos-retry.result) && !needs.cases-macos-retry.outputs.started }}
+    runs-on: macos-15
+    timeout-minutes: 150
+    outputs: *macos-outputs
+    env: *cases-macos-env
+    steps: *cases-macos-steps
+
+  cases-macos-retry-3:
+    name: Unit, sanity and regression tests (macOS, fourth attempt)
+    needs: [source, cases-macos-retry-2]
+    if: ${{ !cancelled() && !contains(fromJSON('["success", "skipped"]'), needs.cases-macos-retry-2.result) && !needs.cases-macos-retry-2.outputs.started }}
+    runs-on: macos-26-intel
+    timeout-minutes: 150
+    outputs: *macos-outputs
+    env: *cases-macos-env
+    steps: *cases-macos-steps
+
   report:
     name: Release decision
-    needs: [source, unit-tests, build-server, build-windows, build-linux, smoke-windows, smoke-linux, monitor-cases, package-macos, package-macos-retry, cases-macos, cases-macos-retry]
+    needs: [source, unit-tests, build-server, build-windows, build-linux, smoke-windows, smoke-linux, monitor-cases, package-macos, package-macos-retry, package-macos-retry-2, package-macos-retry-3, cases-macos, cases-macos-retry, cases-macos-retry-2, cases-macos-retry-3]
     if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
