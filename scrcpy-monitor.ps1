@@ -9,8 +9,8 @@
     A restarting device stays in the list as "Device restarting"; a device that is turned off, unplugged or
     closed is removed from the list. Closing a scrcpy window, or "Stop and close", stops that device;
     "Refresh" in the control panel or tray icon, or running the monitor again, shows it again. Once every
-    window is closed, the monitor exits unless the control panel is open. The control panel opens when the
-    first device window starts; closing it keeps the monitor in the tray. Global actions are in its File,
+    window is closed, the monitor exits unless the control panel is open. The control panel opens as soon as
+    the monitor starts; closing it exits the monitor. Global actions are in its File,
     Recording, Logs, Window and Help menus, and a column header click sorts the device list. Ctrl+Alt+M
     opens the tray menu at the mouse pointer from any application.
 
@@ -397,6 +397,17 @@ function Read-AdbDevices {
         }
     }
     $devices
+}
+
+function Test-AdbStarted {
+    if (-not $script:AdbStart) { return $true }
+    if (-not $script:AdbStart.HasExited) {
+        if (((Get-Date) - $script:AdbStartedAt).TotalSeconds -lt 15) { return $false }
+        try { $script:AdbStart.Kill() } catch { }
+    }
+    $script:AdbStart.Dispose()
+    $script:AdbStart = $null
+    $true
 }
 
 function Get-AdbDevices {
@@ -807,6 +818,17 @@ function New-Session([string]$DeviceSerial, [string]$State) {
     $session
 }
 
+function Set-DeviceState($Session, [string]$State) {
+    if ($State -eq $Session.LastState) { return }
+    Write-Log "[$($Session.Serial)] adb state: $State"
+    if ($State -eq 'device') {
+        $script:WifiSerials.Remove($Session.Serial)
+        $Session.RestartingAt = $null
+        $Session.PoweringOff = $false
+    }
+    $Session.LastState = $State
+}
+
 function Set-RecordState($Session) {
     $state = if ($Session.Recording) { '1' } else { '0' }
     try { [System.IO.File]::WriteAllText($Session.ControlPath, $state) } catch { Write-Log "[$($Session.Serial)] Could not write $($Session.ControlPath): $($_.Exception.Message)" }
@@ -859,7 +881,6 @@ function Start-Display($Session) {
     $Session.WindowShown = $false
     $Session.ScrcpyPid = 0
     $Session.NextWake = (Get-Date).AddSeconds(5)
-    if ($script:PanelPending) { Show-Panel }
 }
 
 function Test-WindowShown($Session) {
@@ -2329,6 +2350,15 @@ function Invoke-Tick {
         }
     }
 
+    $added = @($targets | Where-Object { -not $script:Sessions.ContainsKey($_) -and -not $script:RemovedSerials.Contains($_) -and -not $script:ClosedSerials.ContainsKey($_) } | Select-Object -Unique)
+    foreach ($deviceSerial in $added) {
+        $state = if ($devices.ContainsKey($deviceSerial)) { $devices[$deviceSerial] } else { 'missing' }
+        Set-DeviceState (New-Session $deviceSerial $state) $state
+    }
+    if ($added.Count -and $script:Panel) {
+        Update-Panel
+        $script:Panel.Update()
+    }
     foreach ($deviceSerial in $targets) {
         if ($script:RemovedSerials.Contains($deviceSerial) -or $script:ClosedSerials.ContainsKey($deviceSerial)) { continue }
         $session = if ($script:Sessions.ContainsKey($deviceSerial)) { $script:Sessions[$deviceSerial] } else { New-Session $deviceSerial $devices[$deviceSerial] }
@@ -2336,15 +2366,7 @@ function Invoke-Tick {
         if ($session.UserClosed) { continue }
 
         $state = if ($devices.ContainsKey($deviceSerial)) { $devices[$deviceSerial] } else { 'missing' }
-        if ($state -ne $session.LastState) {
-            Write-Log "[$deviceSerial] adb state: $state"
-            if ($state -eq 'device') {
-                $script:WifiSerials.Remove($deviceSerial)
-                $session.RestartingAt = $null
-                $session.PoweringOff = $false
-            }
-            $session.LastState = $state
-        }
+        Set-DeviceState $session $state
         $lostAt = if ($session.DropSince) { $session.DropSince } else { $now }
         if ($state -eq 'device') { $session.MissingSince = $null } elseif (-not $session.MissingSince) { $session.MissingSince = $lostAt }
         if ($state -notin @('missing', 'offline')) { $session.GoneSince = $null } elseif (-not $session.GoneSince) { $session.GoneSince = $lostAt }
@@ -2622,6 +2644,7 @@ function Show-About {
     $details.Margin = New-Object System.Windows.Forms.Padding(0)
     $details.Text = "Version: $version`nMirroring engine: $engine`nAuthor: $script:Author`n`n" +
         "Mirrors one or more Android devices in separate windows arranged without overlapping, keeps each window open while its device restarts or reconnects, and records the screens.`n`n" +
+        "- The control panel opens as soon as the monitor starts and lists every connected device; the package includes scrcpy, adb and ffmpeg.`n" +
         "- Detects devices connected over USB or Wi-Fi and shows the connection type of each.`n" +
         "- A restarting device stays in the list as Device restarting; a device that is turned off or unplugged is removed.`n" +
         "- A device that adb does not list for a moment stays in the list as Reconnecting... for up to 30 seconds with its window and recording, and Wi-Fi devices are connected again automatically.`n" +
@@ -2637,10 +2660,10 @@ function Show-About {
         "- Snip (Win+Shift+S, Print Screen, Recording > Snip or the tray icon) captures an area, a window, a screen or all screens like the Snipping Tool, copies it to the clipboard, saves it as PNG or JPEG and opens a markup editor (pen, highlighter, rectangle, arrow, eraser, crop, undo, copy, save as).`n" +
         "- The status bar shows the recordings folder and its free space; recordings have no time limit and are stopped and saved automatically when the disk is almost full.`n" +
         "- Device logs (Logs menu, Start device logs or the tray icon) save each device's logcat in the Android Studio Logcat format to a text file, one folder per device, with a copy per checked app (Logs > Choose apps for per-app logs..., which lists PA and PIA first, then the open, running and installed apps, none checked by default) in a subfolder named after the app package; logging continues across restarts and reconnections in the same file.`n" +
-        "- The device log records whether PA, PIA and the checked apps are running (APP STATUS) at the start and after every restart or reconnection, with APP STARTED, APP STOPPED, APP CRASHED and APP NOT RESPONDING lines as they happen; the control panel shows the elapsed time and size of each device log.`n" +
+        "- The device log records whether PA, PIA and the checked apps are running (APP STATUS, with pid) at the start and after every restart or reconnection, with APP STARTED, APP STOPPED, APP CRASHED and APP NOT RESPONDING lines as they happen; the control panel shows the elapsed time and size of each device log.`n" +
         "- Click a column header to sort the list; global actions are in the File, Recording, Logs, Window and Help menus.`n" +
         "- Ctrl+Alt+M opens the tray menu at the mouse pointer from any application (also Window > Show tray menu).`n" +
-        "- Checks for updates at startup (Help > Check for updates automatically) or on request; the portable version updates itself.`n`n" +
+        "- Checks for updates at startup (Help > Check for updates automatically) or on request; the packaged version updates itself.`n`n" +
         'Built on scrcpy by Genymobile (Apache License 2.0).'
     $area = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
     $textSize = $details.GetPreferredSize((New-Object System.Drawing.Size(480, 0)))
@@ -6580,7 +6603,6 @@ function Update-Clocks {
 }
 
 function Show-Panel {
-    $script:PanelPending = $false
     if (-not $script:Panel -or $script:Panel.IsDisposed) { return }
     $script:Panel.Show()
     [void][ScrcpyMonitor.Window]::ShowWindow($script:Panel.Handle, 5)
@@ -8208,9 +8230,8 @@ $script:AppVersions = @{}
 $script:VersionScan = $null
 $script:VersionScanAt = [datetime]::MinValue
 
-[void](Invoke-Hidden $script:Adb @('start-server') 15000)
-
 if ($List) {
+    [void](Invoke-Hidden $script:Adb @('start-server') 15000)
     $devices = Get-AdbDevices
     if ($devices.Count -eq 0) { Write-Host 'No devices found.' }
     foreach ($key in ($devices.Keys | Sort-Object)) {
@@ -8238,6 +8259,10 @@ if (-not $createdMutex) {
 
 Get-ChildItem -LiteralPath $script:RequestDir -File | Remove-Item -Force -ErrorAction SilentlyContinue
 Get-ChildItem -LiteralPath $script:ControlDir -File | Remove-Item -Force -ErrorAction SilentlyContinue
+
+$script:AdbStart = $null
+$script:AdbStartedAt = Get-Date
+try { $script:AdbStart = [System.Diagnostics.Process]::Start((New-HiddenStartInfo $script:Adb 'start-server')) } catch { Write-Log "$script:Adb start-server failed: $($_.Exception.Message)" }
 
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
@@ -8304,7 +8329,6 @@ $script:RecordOnStart = [bool]$Record
 $script:Tray = $null
 $script:Panel = $null
 $script:PanelList = $null
-$script:PanelPending = $false
 $script:PanelResort = $false
 $script:About = $null
 $script:Guide = $null
@@ -8336,6 +8360,11 @@ if (-not $NoTray) {
     $script:Tray.Visible = $true
 }
 
+if ($script:Panel) {
+    Invoke-Safely { Show-Panel }
+    $script:Panel.Update()
+}
+
 $script:MenuKey = $null
 $script:SnipKey = $null
 $script:Snipping = $false
@@ -8355,6 +8384,7 @@ $script:AppContext = New-Object System.Windows.Forms.ApplicationContext
 $script:Timer = New-Object System.Windows.Forms.Timer
 $script:Timer.Interval = 100
 $script:Timer.add_Tick({
+    if (-not (Test-AdbStarted)) { return }
     $script:Timer.Stop()
     Invoke-Safely { Invoke-Tick }
     if (-not $script:Exiting) {
@@ -8386,7 +8416,6 @@ $script:FastTimer.add_Tick({
 $script:FastTimer.Start()
 $script:ClocksReady = $true
 
-$script:PanelPending = [bool]$script:Panel
 Invoke-Safely { Show-UpdateInstalled }
 if (-not $NoUpdateCheck -and $script:AutoUpdateCheck) { Invoke-Safely { Start-UpdateCheck $false } }
 

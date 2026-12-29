@@ -79,6 +79,9 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: 10.13
         run: release/build_macos.sh ${{ matrix.arch }}
 
+      - name: Build ffmpeg
+        run: release/build_ffmpeg_tools.sh release/work/ffmpeg-tools
+
       - uses: actions/download-artifact@v8
         with:
           name: scrcpy-server
@@ -92,6 +95,7 @@ jobs:
         run: |
           mkdir -p monitor-py/bin
           cp -R release/work/build-macos-${{ matrix.arch }}/dist/. monitor-py/bin/
+          cp release/work/ffmpeg-tools/* monitor-py/bin/
           cp release/work/build-server/server/scrcpy-server monitor-py/bin/
           chmod +x monitor-py/bin/scrcpy monitor-py/bin/adb
           printf '{"Repo":"%s","Version":"%s","Built":"%s"}\n' "$GITHUB_REPOSITORY" "$TAG" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > monitor-py/update.json
@@ -141,10 +145,14 @@ jobs:
              libxkbcommon-dev libdrm-dev libva-dev libgbm-dev libgl1-mesa-dev libgles2-mesa-dev \
              libegl1-mesa-dev libdbus-1-dev libibus-1.0-dev libudev-dev libthai-dev \
              libpipewire-0.3-dev libwayland-dev libdecor-0-dev liburing-dev \
-             libxcb-cursor0 libxkbcommon-x11-0 libegl1
+             libxcb-cursor0 libxkbcommon-x11-0 libegl1 \
+             libxcb-shm0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-render0-dev libbsd-dev libmd-dev
 
       - name: Build scrcpy
         run: release/build_linux.sh x86_64
+
+      - name: Build ffmpeg
+        run: release/build_ffmpeg_tools.sh release/work/ffmpeg-tools
 
       - uses: actions/download-artifact@v8
         with:
@@ -159,6 +167,7 @@ jobs:
         run: |
           mkdir -p monitor-py/bin
           cp -R release/work/build-linux-x86_64/dist/. monitor-py/bin/
+          cp release/work/ffmpeg-tools/* monitor-py/bin/
           cp release/work/build-server/server/scrcpy-server monitor-py/bin/
           chmod +x monitor-py/bin/scrcpy monitor-py/bin/adb
           printf '{"Repo":"%s","Version":"%s","Built":"%s"}\n' "$GITHUB_REPOSITORY" "$TAG" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > monitor-py/update.json

@@ -156,9 +156,9 @@ SETUP (once)
 
 START
   Double-click "scrcpy-monitor.vbs" (or the desktop shortcut).
-  A window opens for every connected device (USB or Wi-Fi/TCP), and the "scrcpy monitor" control
-  panel appears as soon as the first device screen starts sharing. Running it again while it is
-  already running shows the control panel and shows again any device you closed.
+  The "scrcpy monitor" control panel opens at once and lists the devices, and a window opens for
+  every connected device (USB or Wi-Fi/TCP). Running it again while it is already running shows
+  the control panel and shows again any device you closed.
   The Connection column shows whether each device uses USB or Wi-Fi. Click a column header to sort
   the list. Global actions are in the File, Recording, Window and Help menus of the control panel.
 

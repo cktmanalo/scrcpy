@@ -20,7 +20,7 @@ PLATFORM = 'Windows' if IS_WINDOWS else 'macOS' if IS_MAC else 'Linux'
 HERE = Path(__file__).resolve().parent
 REPLY_TIMEOUT = 30
 GUIDE = 'scrcpy-monitor-guide.html' if IS_WINDOWS else 'scrcpy-monitor-guide-macos-linux.html'
-READY_LINE = '$script:PanelPending = [bool]$script:Panel'
+READY_LINE = '$script:ClocksReady = $true'
 FAULT = re.compile(r'\bERROR\b|Traceback|Exception\b')
 WM_CLOSE = 0x0010
 

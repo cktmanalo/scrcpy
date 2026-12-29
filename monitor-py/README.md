@@ -174,11 +174,13 @@ Before running PyInstaller, the CI fills `monitor-py/bin/`:
 monitor-py/bin/scrcpy            (scrcpy.exe on Windows)
 monitor-py/bin/scrcpy-server
 monitor-py/bin/adb               (adb.exe + AdbWinApi.dll + AdbWinUsbApi.dll on Windows)
-monitor-py/bin/ffmpeg            optional, joins recording parts
+monitor-py/bin/ffmpeg, ffprobe   optional, edit and combine recordings and record the screen (in the macOS and Linux packages)
 monitor-py/bin/lib/...           optional shared libraries scrcpy needs
 monitor-py/update.json           optional, version/update metadata
 monitor-py/icon.icns             optional, macOS app icon
 ```
+
+On macOS and Linux, `release/build_ffmpeg_tools.sh <folder>` builds ffmpeg and ffprobe for this computer's processor. They need nothing else installed, and macOS 11 or later on a Mac.
 
 Then build:
 
@@ -196,7 +198,7 @@ The single spec handles all three platforms. The icons are taken from `../app/da
 Scrcpy Monitor.app/Contents/
   Info.plist                 LSUIElement = true (menu bar only, no Dock icon)
   MacOS/scrcpy-monitor
-  Resources/bin/             scrcpy, scrcpy-server, adb, ffmpeg
+  Resources/bin/             scrcpy, scrcpy-server, adb, ffmpeg, ffprobe
   Resources/icons/
   Resources/update.json
 ```
@@ -216,7 +218,7 @@ As an alternative, right-click the app, choose Open, and confirm.
 ```
 scrcpy-monitor/
   scrcpy-monitor             executable
-  bin/                       scrcpy, scrcpy-server, adb, ffmpeg
+  bin/                       scrcpy, scrcpy-server, adb, ffmpeg, ffprobe
   icons/
   install.sh
   scrcpy-monitor.desktop
@@ -227,7 +229,7 @@ Ship it as `tar -C dist -czf scrcpy-monitor-linux-x86_64-<tag>.tar.gz scrcpy-mon
 
 To install, extract the archive and run `./scrcpy-monitor/install.sh`. The script copies the folder to `~/.local/opt/scrcpy-monitor` and installs `scrcpy-monitor.desktop` into `~/.local/share/applications`. Run `install.sh --uninstall` to remove both.
 
-Some desktops have no system tray, for example GNOME without the AppIndicator extension. There, the panel opens at startup.
+Some desktops have no system tray, for example GNOME without the AppIndicator extension. There, use the panel, which opens at startup on every desktop.
 
 You may need udev rules for USB debugging; `android-sdk-platform-tools-common` provides them on Debian/Ubuntu.
 

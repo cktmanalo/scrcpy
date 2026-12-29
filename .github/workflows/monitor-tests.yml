@@ -281,12 +281,25 @@ jobs:
              libxkbcommon-dev libdrm-dev libva-dev libgbm-dev libgl1-mesa-dev libgles2-mesa-dev \
              libegl1-mesa-dev libdbus-1-dev libibus-1.0-dev libudev-dev libthai-dev \
              libpipewire-0.3-dev libwayland-dev libdecor-0-dev liburing-dev \
-             libxcb-cursor0 libxkbcommon-x11-0 libegl1
+             libxcb-cursor0 libxkbcommon-x11-0 libegl1 \
+             libxcb-shm0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-render0-dev libbsd-dev libmd-dev
 
       - name: Build scrcpy
         if: steps.cache.outputs.cache-hit != 'true'
         working-directory: source
         run: release/build_linux.sh x86_64
+
+      - name: Restore an earlier build of ffmpeg
+        id: ffmpeg
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache@v6
+        with:
+          path: ffmpeg-tools
+          key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('source/release/build_ffmpeg_tools.sh') }}
+
+      - name: Build ffmpeg
+        if: steps.cache.outputs.cache-hit != 'true' && steps.ffmpeg.outputs.cache-hit != 'true'
+        run: source/release/build_ffmpeg_tools.sh ffmpeg-tools
 
       - uses: actions/download-artifact@v8
         if: steps.cache.outputs.cache-hit != 'true'
@@ -305,6 +318,7 @@ jobs:
         run: |
           mkdir -p bin ../../package
           cp -R ../release/work/build-linux-x86_64/dist/. bin/
+          cp ../../ffmpeg-tools/* bin/
           cp ../../server/scrcpy-server bin/
           chmod +x bin/scrcpy bin/adb
           printf '{"Repo":"%s","Version":"%s","Built":"%s"}\n' "$GITHUB_REPOSITORY" "$VERSION" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > update.json
@@ -427,9 +441,30 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xvfb xauth openbox xdotool imagemagick dbus-x11 stalonetray ffmpeg \
+          sudo apt-get install -y --no-install-recommends xvfb xauth openbox xdotool imagemagick dbus-x11 stalonetray \
              libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 \
              libxcb-xinerama0 libxcb-shape0 libegl1 libgl1
+
+      - name: Restore an earlier build of ffmpeg
+        id: ffmpeg
+        if: runner.os == 'Linux'
+        uses: actions/cache@v6
+        with:
+          path: ffmpeg-tools
+          key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('source/release/build_ffmpeg_tools.sh') }}
+
+      - name: Build ffmpeg
+        if: runner.os == 'Linux' && steps.ffmpeg.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get install -y nasm pkg-config zlib1g-dev libxcb1-dev libxcb-shm0-dev libxcb-shape0-dev \
+             libxcb-xfixes0-dev libxcb-render0-dev libbsd-dev libmd-dev
+          source/release/build_ffmpeg_tools.sh ffmpeg-tools
+
+      - name: Use the ffmpeg of the package
+        if: runner.os == 'Linux'
+        run: |
+          echo "LAB_FFMPEG=$PWD/ffmpeg-tools/ffmpeg" >> "$GITHUB_ENV"
+          echo "LAB_FFPROBE=$PWD/ffmpeg-tools/ffprobe" >> "$GITHUB_ENV"
 
       - name: Install ffmpeg and the simulated devices
         if: runner.os == 'Windows'
@@ -508,6 +543,19 @@ jobs:
         timeout-minutes: 45
         run: release/build_macos.sh "$ARCH"
 
+      - name: Restore an earlier build of ffmpeg
+        id: ffmpeg
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache@v6
+        with:
+          path: ffmpeg-tools
+          key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('source/release/build_ffmpeg_tools.sh') }}
+
+      - name: Build ffmpeg
+        if: steps.cache.outputs.cache-hit != 'true' && steps.ffmpeg.outputs.cache-hit != 'true'
+        timeout-minutes: 60
+        run: source/release/build_ffmpeg_tools.sh ffmpeg-tools
+
       - uses: actions/download-artifact@v8
         if: steps.cache.outputs.cache-hit != 'true'
         with:
@@ -525,6 +573,7 @@ jobs:
         run: |
           mkdir -p bin ../../package
           cp -R ../release/work/build-macos-$ARCH/dist/. bin/
+          cp ../../ffmpeg-tools/* bin/
           cp ../../server/scrcpy-server bin/
           chmod +x bin/scrcpy bin/adb
           printf '{"Repo":"%s","Version":"%s","Built":"%s"}\n' "$GITHUB_REPOSITORY" "$VERSION" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > update.json
@@ -612,27 +661,29 @@ jobs:
         with:
           python-version: '3.11'
 
+      - name: Restore an earlier build of ffmpeg
+        id: ffmpeg
+        uses: actions/cache@v6
+        with:
+          path: ffmpeg-tools
+          key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('source/release/build_ffmpeg_tools.sh') }}
+
+      - name: Build ffmpeg
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        timeout-minutes: 60
+        run: |
+          brew install nasm || true
+          source/release/build_ffmpeg_tools.sh ffmpeg-tools
+
       - name: Install test tools
         timeout-minutes: 15
         run: |
           mkdir -p "$MONITOR_WORK"
           python -m pip install --quiet -r source/monitor-py/requirements.txt psutil pillow
-          case "$(uname -m)" in
-            arm64) platform=osx-arm64 sha256=488515013ecdeb3756bb81439a58d612866abecd0b3f3bbbc69de5e31a04efff ;;
-            *) platform=osx-64 sha256=0d6a447ffb45a422089b10da0ee284a975e3c511e8445d561ce527626c542324 ;;
-          esac
-          tools="$RUNNER_TEMP/test-tools"
-          mkdir -p "$tools"
-          curl -fsSL --retry 5 --retry-all-errors --connect-timeout 30 -o "$tools/micromamba" \
-            "https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-1/micromamba-$platform"
-          echo "$sha256  $tools/micromamba" | shasum -a 256 -c -
-          chmod +x "$tools/micromamba"
-          "$tools/micromamba" create -y -q --no-rc -r "$tools/packages" -p "$tools/ffmpeg" \
-            --override-channels -c conda-forge 'ffmpeg=9.1.0=gpl*'
-          "$tools/ffmpeg/bin/ffmpeg" -hide_banner -encoders | grep libx264
-          "$tools/ffmpeg/bin/ffprobe" -version
-          echo "LAB_FFMPEG=$tools/ffmpeg/bin/ffmpeg" >> "$GITHUB_ENV"
-          echo "LAB_FFPROBE=$tools/ffmpeg/bin/ffprobe" >> "$GITHUB_ENV"
+          ffmpeg-tools/ffmpeg -hide_banner -encoders | grep libx264
+          ffmpeg-tools/ffprobe -version
+          echo "LAB_FFMPEG=$PWD/ffmpeg-tools/ffmpeg" >> "$GITHUB_ENV"
+          echo "LAB_FFPROBE=$PWD/ffmpeg-tools/ffprobe" >> "$GITHUB_ENV"
 
       - name: Unit tests
         timeout-minutes: 15

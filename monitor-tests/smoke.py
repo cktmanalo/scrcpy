@@ -198,11 +198,21 @@ class WindowsPackage:
                    'ForEach-Object { Stop-Process -Id $_.ProcessId -Force }')
 
 
+def create_video(tools, source, name):
+    with tempfile.TemporaryDirectory() as folder:
+        video = Path(folder) / 'video.mp4'
+        code, output = run(tools / 'ffmpeg', '-v', 'error', '-f', source, '-i', name, '-t', '2', '-c:v', 'libx264',
+                           '-pix_fmt', 'yuv420p', video)
+        check(code == 0, f'ffmpeg could not create a video: {output[:300]}')
+        code, output = run(tools / 'ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', video)
+        check(code == 0 and abs(float(output) - 2) < 0.2, f'the video is not 2 seconds long: {output[:300]}')
+
+
 class LinuxPackage:
     required = ['scrcpy-monitor', 'install.sh', 'scrcpy-monitor.desktop', 'update.json',
                 'scrcpy-monitor-guide-macos-linux.html', 'bin/scrcpy', 'bin/scrcpy-server', 'bin/adb',
-                'icons/scrcpy.png']
-    tool_commands = [('scrcpy', '--version'), ('adb', 'version')]
+                'bin/ffmpeg', 'bin/ffprobe', 'bin/ffmpeg-LICENSE.txt', 'icons/scrcpy.png']
+    tool_commands = [('scrcpy', '--version'), ('adb', 'version'), ('ffmpeg', '-version'), ('ffprobe', '-version')]
     list_args = ['--list']
     show_args = ['--command', 'show-panel']
     exit_args = ['--command', 'exit']
@@ -224,6 +234,15 @@ class LinuxPackage:
         code, output = run('desktop-file-validate', self.menu_entry)
         check(code == 0, f'the applications menu entry is not valid: {output}')
         return 'install.sh installed the app and its menu entry'
+
+    def ffmpeg(self):
+        for name in ('ffmpeg', 'ffprobe'):
+            code, output = run('readelf', '-d', self.tools / name)
+            outside = [library for library in re.findall(r'NEEDED.*\[(.+)\]', output)
+                       if not re.fullmatch(r'(ld-linux-x86-64|lib(c|m|mvec|dl|rt|pthread))\.so\.\d+', library)]
+            check(code == 0 and not outside, f'{name} needs libraries that must be installed: {outside or output[:300]}')
+        create_video(self.tools, 'x11grab', os.environ['DISPLAY'])
+        return 'needs nothing installed and records the screen as an H.264 video'
 
     def cli(self, *args):
         return run(self.target / 'scrcpy-monitor', *args)
@@ -250,7 +269,8 @@ class LinuxPackage:
 
 
 class MacPackage:
-    required = ['Contents/MacOS/scrcpy-monitor', 'Contents/Info.plist']
+    required = ['Contents/MacOS/scrcpy-monitor', 'Contents/Info.plist', 'Contents/Resources/bin/ffmpeg',
+                'Contents/Resources/bin/ffprobe', 'Contents/Resources/bin/ffmpeg-LICENSE.txt']
     tool_commands = LinuxPackage.tool_commands
     list_args = LinuxPackage.list_args
     show_args = LinuxPackage.show_args
@@ -270,6 +290,19 @@ class MacPackage:
         check(code == 0, f'copying the app failed: {output}')
         check(any(self.target.rglob('scrcpy-monitor-guide-macos-linux.html')), 'the user guide is not in the app')
         return 'app copied to the Applications folder'
+
+    def ffmpeg(self):
+        for name in ('ffmpeg', 'ffprobe'):
+            code, output = run('otool', '-L', self.tools / name)
+            outside = [line.split()[0] for line in output.splitlines()[1:]
+                       if not line.strip().startswith(('/usr/lib/', '/System/Library/'))]
+            check(code == 0 and not outside, f'{name} needs libraries that are not part of macOS: {outside or output}')
+            minimum = re.search(r'\bminos (\d+)', run('otool', '-l', self.tools / name)[1])
+            check(minimum and int(minimum[1]) <= 11, f'{name} does not run on macOS 11')
+        code, output = run(self.tools / 'ffmpeg', '-hide_banner', '-f', 'avfoundation', '-list_devices', 'true', '-i', '')
+        check('Capture screen 0' in output, f'ffmpeg cannot record the screen: {output[:300]}')
+        create_video(self.tools, 'lavfi', 'testsrc=duration=2:size=1280x720:rate=30')
+        return 'needs nothing installed, finds the screen and creates an H.264 video'
 
     def cli(self, *args):
         return run(self.target / 'Contents/MacOS/scrcpy-monitor', *args)
@@ -342,13 +375,17 @@ class Smoke:
         return output
 
     def start(self):
+        started = time.monotonic()
         self.package.start()
+        wait(panels, 90, 'the control panel to open by itself')
+        opened = time.monotonic() - started
         wait(lambda: 'Monitor started (' in log_text(), 90, 'the monitor to start')
         time.sleep(5)
         consoles = [w['title'] for w in windows() if w['class'] in CONSOLE_CLASSES
                     and re.search('powershell|scrcpy', w['title'], re.I)]
         check(not consoles, f'a console window is visible: {consoles}')
-        return 'monitor started without a console window'
+        check('ffmpeg not found' not in log_text(), 'the monitor did not find its ffmpeg')
+        return f'control panel opened by itself in {opened:.1f} s, without a console window'
 
     def show_panel(self):
         code, output = self.package.cli(*self.package.show_args)
@@ -380,6 +417,8 @@ class Smoke:
     def main(self):
         self.step('Package contents', self.contents)
         self.step('Bundled tools', self.tool_versions)
+        if not IS_WINDOWS:
+            self.step('Bundled ffmpeg', self.package.ffmpeg)
         if self.step('Install', self.package.install):
             self.step('List devices', self.list_devices)
             self.step('Command without a running monitor', self.not_running)

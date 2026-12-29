@@ -131,7 +131,7 @@ class LogAppsDialog(QDialog):
 
 
 class AboutDialog(QDialog):
-    def __init__(self, version, engine_text, repo, show_history):
+    def __init__(self, version, engine_text, repo, show_history, update_text='', install_update=None):
         super().__init__(None)
         self.setWindowTitle('About Scrcpy Monitor')
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -149,6 +149,8 @@ class AboutDialog(QDialog):
             f'Version: {version}\nMirroring engine: {engine_text}\nAuthor: {AUTHOR}\n\n'
             'Mirrors one or more Android devices in separate windows arranged without overlapping, keeps each '
             'window open while its device restarts or reconnects, and records the screens.\n\n'
+            '- The control panel opens as soon as the monitor starts and lists every connected device; the package '
+            'includes scrcpy, adb and ffmpeg.\n'
             '- Detects devices connected over USB or Wi-Fi and shows the connection type of each.\n'
             '- A restarting device stays in the list as Device restarting; a device that is turned off or unplugged '
             'is removed.\n'
@@ -215,8 +217,20 @@ class AboutDialog(QDialog):
         link = QLabel(f'<a href="https://github.com/{repo}">https://github.com/{repo}</a>')
         link.setOpenExternalLinks(True)
         layout.addWidget(link)
+        if update_text:
+            notice = QLabel(update_text)
+            font = notice.font()
+            font.setBold(True)
+            notice.setFont(font)
+            layout.addWidget(notice)
         row = QHBoxLayout()
         row.addStretch(1)
+        if install_update:
+            install = QPushButton('Install update')
+            install.setAutoDefault(False)
+            install.clicked.connect(self.close)
+            install.clicked.connect(safely(lambda *_: install_update()))
+            row.addWidget(install)
         history = QPushButton('Version history')
         history.setAutoDefault(False)
         history.clicked.connect(safely(lambda *_: show_history()))
@@ -610,9 +624,7 @@ class Controller(QObject):
             if self.menu_keys:
                 self.panel.tray_menu_item.setShortcut(QKeySequence('Meta+Alt+M' if IS_MAC else 'Ctrl+Alt+M'))
             self.panel.tray_menu_item.setVisible(True)
-        self.no_tray_fallback = not options.no_tray and self.tray is None
         engine.has_panel = self.panel is not None
-        engine.panel_pending = self.panel is not None and not self.no_tray_fallback
         self.timer = QTimer(self)
         self.timer.setInterval(int(options.poll_seconds * 1000))
         self.timer.timeout.connect(safely(engine.post_tick))
@@ -631,6 +643,8 @@ class Controller(QObject):
         self.timer.start()
         self.fast_timer.start()
         QTimer.singleShot(100, safely(self.engine.post_tick))
+        if self.panel:
+            self.show_panel()
         if self.menu_keys and not self.menu_keys.enable():
             safely(self.menu_keys.disable)()
             self.menu_keys = None
@@ -639,8 +653,6 @@ class Controller(QObject):
             log(f'Could not register {MENU_SHORTCUT} to show the tray menu; another application may be using it.')
         if (self.tray or self.panel) and self.snip.key_wanted():
             safely(self.snip.enable_key)()
-        if self.no_tray_fallback and self.panel:
-            self.show_panel()
         if not self.options.no_update_check and self.auto_update_check:
             self.start_update_check(False)
 
@@ -737,6 +749,8 @@ class Controller(QObject):
                 self.notify(event[1], event[2])
             elif kind == 'show_panel':
                 self.show_panel()
+            elif kind == 'refresh':
+                self.refresh()
             elif kind == 'message':
                 self.show_message(event[1], icon=event[2])
             elif kind == 'confirm':
@@ -823,7 +837,6 @@ class Controller(QObject):
         self.finish()
 
     def show_panel(self):
-        self.engine.panel_pending = False
         if not self.panel:
             return
         if self.panel.isMinimized():
@@ -1229,8 +1242,16 @@ class Controller(QObject):
             return
         version = self.version.display if self.version.enabled else 'development build'
         scrcpy = self.engine.scrcpy_version
+        update_text, install = '', None
+        if self.available_update:
+            tag = logic.display_version(self.available_update['tag'])
+            if self.updating:
+                update_text = f'Installing update {tag}... the monitor restarts when it is ready.'
+            else:
+                update_text = f'Update {tag} is available.'
+                install = lambda: self.start_update_check(True)
         self.about = AboutDialog(version, f'scrcpy {scrcpy}' if scrcpy else 'scrcpy', self.version.repo,
-                                 lambda: self.show_guide('history'))
+                                 lambda: self.show_guide('history'), update_text, install)
         self.about.setWindowIcon(self.icon)
         self.about.destroyed.connect(lambda *_: setattr(self, 'about', None))
         self.about.show()

@@ -287,7 +287,6 @@ class Engine:
         self.screen_active = False
         self.screen_pending = 0
         self.has_panel = True
-        self.panel_pending = False
         self.arrange_area = None
         self.last_arrange_area = None
         self.arrange_requested_at = None
@@ -584,6 +583,16 @@ class Engine:
         self.set_record_state(session)
         return session
 
+    def set_state(self, session, state):
+        if state == session.last_state:
+            return
+        log(f'[{session.serial}] adb state: {state}')
+        if state == 'device':
+            self.wifi_serials.pop(session.serial, None)
+            session.restarting_at = None
+            session.powering_off = False
+        session.last_state = state
+
     def set_record_state(self, session):
         try:
             Path(session.control_path).write_text('1' if session.recording else '0', encoding='ascii')
@@ -671,9 +680,6 @@ class Engine:
         session.display_started_at = datetime.now()
         session.window_shown = False
         session.next_wake = datetime.now() + timedelta(seconds=5)
-        if self.panel_pending:
-            self.panel_pending = False
-            self.ui_events.put(('show_panel',))
 
     def update_display(self, session, devices, ready):
         now = datetime.now()
@@ -1797,6 +1803,13 @@ class Engine:
             elif self.closed_serials[closed_serial] and closed_serial not in devices:
                 del self.closed_serials[closed_serial]
                 log(f'[{closed_serial}] Closed device disconnected; it is shown again when it reconnects.')
+        added = [s for s in dict.fromkeys(targets)
+                 if s not in self.sessions and s not in self.removed_serials and s not in self.closed_serials]
+        for serial in added:
+            self.set_state(self.new_session(serial), devices.get(serial, 'missing'))
+        if added:
+            self.publish()
+            self.ui_events.put(('refresh',))
         for serial in targets:
             if serial in self.removed_serials or serial in self.closed_serials:
                 continue
@@ -1806,13 +1819,7 @@ class Engine:
             if session.user_closed:
                 continue
             state = devices.get(serial, 'missing')
-            if state != session.last_state:
-                log(f'[{serial}] adb state: {state}')
-                if state == 'device':
-                    self.wifi_serials.pop(serial, None)
-                    session.restarting_at = None
-                    session.powering_off = False
-                session.last_state = state
+            self.set_state(session, state)
             lost_at = session.drop_since or now
             if state == 'device':
                 session.missing_since = None
