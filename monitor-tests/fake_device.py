@@ -5,8 +5,12 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+
+if sys.platform == 'win32':
+    import msvcrt
 
 LAB = Path(os.environ.get('MONITOR_LAB') or '.')
 SHUTDOWN_SECONDS = 2.0
@@ -114,8 +118,24 @@ def find(serial):
     return None, None
 
 
+@contextmanager
+def write_lock(name):
+    if sys.platform != 'win32':
+        yield
+        return
+    with open(LAB / f'{name}.lock', 'a') as lock:
+        for _ in range(200):
+            try:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                time.sleep(0.01)
+        yield
+
+
 def note(name, text):
-    with open(LAB / name, 'a', encoding='utf-8') as log:
+    with write_lock(name), open(LAB / name, 'a', encoding='utf-8') as log:
         log.write(f'{time.time():.3f} {text}\n')
 
 

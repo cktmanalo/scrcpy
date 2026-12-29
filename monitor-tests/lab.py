@@ -103,16 +103,16 @@ class Lab:
     def connect(self, address):
         write_atomic(self.root / 'connections' / address.replace(':', '_'), repr(time.time()))
 
-    def adb_calls(self):
-        path = self.root / 'adb.log'
-        lines = path.read_text(encoding='utf-8').splitlines() if path.exists() else []
+    def calls(self, name):
+        path = self.root / name
+        lines = path.read_text(encoding='utf-8').split('\n')[:-1] if path.exists() else []
         return [json.loads(line.split(' ', 1)[1]) for line in lines]
 
+    def adb_calls(self):
+        return self.calls('adb.log')
+
     def recorder_calls(self):
-        path = self.root / 'scrcpy.log'
-        lines = path.read_text(encoding='utf-8').splitlines() if path.exists() else []
-        calls = [json.loads(line.split(' ', 1)[1]) for line in lines]
-        return [call for call in calls if any(item.startswith('--record=') for item in call)]
+        return [call for call in self.calls('scrcpy.log') if any(item.startswith('--record=') for item in call)]
 
     def videos(self, pattern='*.mp4', root=None):
         return sorted(path for path in Path(root or self.recordings).rglob(pattern) if path.is_file())
