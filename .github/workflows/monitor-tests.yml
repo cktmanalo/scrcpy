@@ -1,0 +1,672 @@
+name: Monitor release tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Monitor branch, tag or commit to test (empty: this branch, or the release branch)'
+        type: string
+        default: ''
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Monitor branch, tag or commit to test'
+        type: string
+        default: ''
+  push:
+    paths:
+      - '.github/workflows/monitor-tests.yml'
+      - 'monitor-tests/**'
+      - 'monitor-py/**'
+      - 'scrcpy-monitor.ps1'
+      - 'scrcpy-monitor.vbs'
+      - 'scrcpy-monitor-guide*.html'
+      - 'package-portable.ps1'
+      - 'app/**'
+      - 'server/**'
+      - 'release/**'
+      - 'meson*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: monitor-tests-${{ github.ref }}-${{ inputs.ref }}
+  cancel-in-progress: true
+
+env:
+  UPSTREAM: https://github.com/Genymobile/scrcpy.git
+  LIBUSB: https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-libusb-1.0.30-1-any.pkg.tar.zst
+
+jobs:
+  source:
+    name: Choose monitor version
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      sha: ${{ steps.pick.outputs.sha }}
+      version: ${{ steps.pick.outputs.version }}
+      ref: ${{ steps.pick.outputs.ref }}
+      build: ${{ steps.pick.outputs.build }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Resolve the version to test
+        id: pick
+        env:
+          REF: ${{ inputs.ref }}
+          DEFAULT_REF: ${{ vars.MONITOR_REF || 'bugfix/release-v5.2.1' }}
+        run: |
+          recipe="$(sha256sum .github/workflows/monitor-tests.yml | cut -c1-12)"
+          if [ -z "$REF" ] && [ ! -f scrcpy-monitor.ps1 ]; then
+            REF="$DEFAULT_REF"
+          fi
+          if [ -n "$REF" ]; then
+            git checkout --quiet --detach "origin/$REF" 2>/dev/null || git checkout --quiet --detach "$REF"
+          fi
+          test -f scrcpy-monitor.ps1 || { echo "::error::${REF:-this branch} does not contain the scrcpy monitor"; exit 1; }
+          git fetch --quiet --no-tags "$UPSTREAM" 'refs/tags/v*:refs/tags/v*'
+          sha="$(git rev-parse HEAD)"
+          version="qa-$(git describe --tags --first-parent --match 'v[0-9]*' --always)"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "build=$sha-$version-$recipe" >> "$GITHUB_OUTPUT"
+          echo "ref=${REF:-$GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          echo "Testing **$version** (\`$sha\`, ${REF:-$GITHUB_REF_NAME})" >> "$GITHUB_STEP_SUMMARY"
+
+  unit-tests:
+    name: Unit tests (${{ matrix.name }})
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows, runner: windows-latest }
+          - { name: Linux, runner: ubuntu-22.04 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: Install Qt libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1
+
+      - name: Check the PowerShell scripts
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $failed = $false
+          foreach ($file in 'scrcpy-monitor.ps1', 'package-portable.ps1') {
+              $errors = $null
+              [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file).Path, [ref]$null, [ref]$errors)
+              foreach ($item in $errors) {
+                  Write-Host "::error file=$file,line=$($item.Extent.StartLineNumber)::$($item.Message)"
+                  $failed = $true
+              }
+          }
+          if ($failed) { exit 1 }
+
+      - name: Unit tests
+        working-directory: monitor-py
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -m compileall -q scrcpy_monitor main.py
+          python -m pip install --quiet -r requirements.txt
+          python -m unittest discover -s tests -v
+
+  build-server:
+    name: Build server
+    needs: source
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GRADLE: gradle
+    steps:
+      - name: Restore an earlier build of this version
+        id: cache
+        uses: actions/cache@v6
+        with:
+          path: server
+          key: monitor-server-${{ needs.source.outputs.build }}
+
+      - uses: actions/checkout@v6
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          path: source
+
+      - uses: actions/setup-java@v5
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          distribution: zulu
+          java-version: '17'
+
+      - name: Build
+        if: steps.cache.outputs.cache-hit != 'true'
+        working-directory: source
+        run: |
+          release/build_server.sh
+          mkdir -p ../server
+          cp release/work/build-server/server/scrcpy-server ../server/
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: scrcpy-server
+          path: server/scrcpy-server
+          if-no-files-found: error
+          overwrite: true
+
+  build-windows:
+    name: Build package (Windows)
+    needs: [source, build-server]
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Restore an earlier build of this version
+        id: cache
+        uses: actions/cache@v6
+        with:
+          path: package
+          key: monitor-windows-${{ needs.source.outputs.build }}
+
+      - uses: actions/checkout@v6
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          path: source
+          fetch-depth: 0
+
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-meson
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-sdl3
+            mingw-w64-x86_64-ffmpeg
+
+      - name: Install libusb
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        run: pacman -U --noconfirm "$LIBUSB"
+
+      - uses: actions/download-artifact@v8
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          name: scrcpy-server
+          path: source/x/server
+
+      - name: Build scrcpy
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        working-directory: source
+        run: |
+          mv x/server/scrcpy-server ../scrcpy-server
+          rm -rf x
+          meson setup x --buildtype=release --strip -Db_lto=true -Dcompile_server=false
+          ninja -C x
+          mkdir -p x/server
+          mv ../scrcpy-server x/server/
+
+      - name: Create the portable package
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: powershell
+        working-directory: source
+        env:
+          MSYS_ROOT: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          git fetch --quiet --no-tags $env:UPSTREAM 'refs/tags/v*:refs/tags/v*'
+          .\package-portable.ps1 -NoBuild -MsysRoot $env:MSYS_ROOT -AdbDir "$env:ANDROID_HOME\platform-tools" -UpdateRepo $env:GITHUB_REPOSITORY
+          New-Item -ItemType Directory -Force ..\package | Out-Null
+          Copy-Item dist\*.zip ..\package
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-windows
+          path: package/*.zip
+          if-no-files-found: error
+          overwrite: true
+
+  build-linux:
+    name: Build package (Linux)
+    needs: [source, build-server]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.source.outputs.version }}
+    steps:
+      - name: Restore an earlier build of this version
+        id: cache
+        uses: actions/cache@v6
+        with:
+          path: package
+          key: monitor-linux-${{ needs.source.outputs.build }}
+
+      - uses: actions/checkout@v6
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          path: source
+
+      - name: Install dependencies
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y meson ninja-build nasm ffmpeg libavcodec-dev \
+             libavdevice-dev libavformat-dev libavutil-dev libswresample-dev \
+             libusb-1.0-0 libusb-1.0-0-dev libv4l-dev \
+             libasound2-dev libpulse-dev \
+             libaudio-dev libfribidi-dev libjack-dev libsndio-dev libx11-dev libxext-dev \
+             libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
+             libxkbcommon-dev libdrm-dev libva-dev libgbm-dev libgl1-mesa-dev libgles2-mesa-dev \
+             libegl1-mesa-dev libdbus-1-dev libibus-1.0-dev libudev-dev libthai-dev \
+             libpipewire-0.3-dev libwayland-dev libdecor-0-dev liburing-dev \
+             libxcb-cursor0 libxkbcommon-x11-0 libegl1
+
+      - name: Build scrcpy
+        if: steps.cache.outputs.cache-hit != 'true'
+        working-directory: source
+        run: release/build_linux.sh x86_64
+
+      - uses: actions/download-artifact@v8
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          name: scrcpy-server
+          path: server
+
+      - uses: actions/setup-python@v6
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          python-version: '3.11'
+
+      - name: Build the app
+        if: steps.cache.outputs.cache-hit != 'true'
+        working-directory: source/monitor-py
+        run: |
+          mkdir -p bin ../../package
+          cp -R ../release/work/build-linux-x86_64/dist/. bin/
+          cp ../../server/scrcpy-server bin/
+          chmod +x bin/scrcpy bin/adb
+          printf '{"Repo":"%s","Version":"%s","Built":"%s"}\n' "$GITHUB_REPOSITORY" "$VERSION" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > update.json
+          python -m pip install --quiet -r requirements.txt pyinstaller
+          pyinstaller --noconfirm --clean scrcpy-monitor.spec
+          tar -C dist -czf "../../package/scrcpy-monitor-linux-x86_64-$VERSION.tar.gz" scrcpy-monitor
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-linux
+          path: package/*.tar.gz
+          if-no-files-found: error
+          overwrite: true
+
+  smoke-windows:
+    name: Smoke test (Windows)
+    needs: build-windows
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: package-windows
+          path: package
+
+      - name: Smoke test
+        shell: bash
+        run: python monitor-tests/smoke.py package/*.zip --output results
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: results-smoke-windows
+          path: results
+          overwrite: true
+
+  smoke-linux:
+    name: Smoke test (Linux)
+    needs: build-linux
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: Install a desktop
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth openbox xdotool imagemagick dbus-x11 desktop-file-utils libglib2.0-bin \
+             libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 \
+             libxcb-xinerama0 libxcb-shape0 libegl1 libgl1
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: package-linux
+          path: package
+
+      - name: Smoke test
+        run: |
+          xvfb-run -a -s '-screen 0 1920x1080x24' dbus-run-session -- bash -c '
+            openbox & sleep 2
+            python monitor-tests/smoke.py package/*.tar.gz --output results'
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: results-smoke-linux
+          path: results
+          overwrite: true
+
+  monitor-cases:
+    name: ${{ matrix.suite == 'sanity' && 'Sanity' || 'Regression' }} test (${{ matrix.system }}, ${{ matrix.shard }})
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [Windows, Linux]
+        suite: [regression]
+        shard: [1/3, 2/3, 3/3]
+        include:
+          - { system: Windows, suite: sanity, shard: 1/1 }
+          - { system: Linux, suite: sanity, shard: 1/1 }
+    runs-on: ${{ matrix.system == 'Windows' && 'windows-latest' || 'ubuntu-22.04' }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      MONITOR_WORK: ${{ matrix.system == 'Windows' && 'C:\mw' || '/tmp/mw' }}
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONIOENCODING: utf-8
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          path: source
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: Install test tools
+        run: |
+          mkdir -p "$MONITOR_WORK"
+          python -m pip install --quiet -r source/monitor-py/requirements.txt psutil pillow
+
+      - name: Install a desktop
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth openbox xdotool imagemagick dbus-x11 stalonetray ffmpeg \
+             libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 \
+             libxcb-xinerama0 libxcb-shape0 libegl1 libgl1
+
+      - name: Install ffmpeg and the simulated devices
+        if: runner.os == 'Windows'
+        run: |
+          gh release download latest -R BtbN/FFmpeg-Builds -p ffmpeg-master-latest-win64-gpl-shared.zip -D ffmpeg
+          7z x -y -bso0 -offmpeg ffmpeg/*.zip
+          cygpath -w "$PWD/ffmpeg/ffmpeg-master-latest-win64-gpl-shared/bin" >> "$GITHUB_PATH"
+          python -m pip install --quiet pyinstaller
+          pyinstaller --noconfirm --log-level WARN --console --name adb --distpath fakes monitor-tests/fake_device.py
+          cp fakes/adb/adb.exe fakes/adb/scrcpy.exe
+          powershell -NoProfile -Command 'Set-DisplayResolution -Width 1920 -Height 1080 -Force' || true
+
+      - name: Run the test cases
+        env:
+          SUITE: ${{ matrix.suite }}
+          SHARD: ${{ matrix.shard }}
+          VERSION: ${{ needs.source.outputs.version }}
+        run: |
+          test=(python monitor-tests/regression.py --suite "$SUITE" --shard "$SHARD" --source source --version "$VERSION" --output results)
+          case "$RUNNER_OS" in
+            Windows) "${test[@]}" --fakes fakes/adb ;;
+            Linux) xvfb-run -a -s '-screen 0 1920x1080x24' dbus-run-session -- bash -c 'openbox & sleep 2; "$@"' _ "${test[@]}" ;;
+          esac
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: results-${{ matrix.suite }}-${{ matrix.system }}-${{ strategy.job-index }}
+          path: results
+          overwrite: true
+
+  package-macos:
+    name: Build and smoke test (macOS)
+    needs: [source, build-server]
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    outputs: &macos-outputs
+      started: ${{ steps.begin.outputs.started }}
+    env: &package-macos-env
+      VERSION: ${{ needs.source.outputs.version }}
+    steps: &package-macos-steps
+      - name: Read the processor type
+        id: begin
+        run: |
+          echo "started=true" >> "$GITHUB_OUTPUT"
+          echo "ARCH=$(uname -m | sed s/arm64/aarch64/)" >> "$GITHUB_ENV"
+
+      - name: Restore an earlier build of this version
+        id: cache
+        uses: actions/cache@v6
+        with:
+          path: package
+          key: monitor-macos-${{ runner.arch }}-${{ needs.source.outputs.build }}
+
+      - uses: actions/checkout@v6
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          path: source
+
+      - name: Install dependencies
+        if: steps.cache.outputs.cache-hit != 'true'
+        timeout-minutes: 15
+        run: |
+          pipx install meson
+          pipx install ninja
+          echo "$(pipx environment --value PIPX_BIN_DIR)" >> "$GITHUB_PATH"
+          brew install nasm libiconv zlib automake autoconf libtool || true
+
+      - name: Build scrcpy
+        if: steps.cache.outputs.cache-hit != 'true'
+        working-directory: source
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '10.13'
+        timeout-minutes: 45
+        run: release/build_macos.sh "$ARCH"
+
+      - uses: actions/download-artifact@v8
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          name: scrcpy-server
+          path: server
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: Build the app
+        if: steps.cache.outputs.cache-hit != 'true'
+        working-directory: source/monitor-py
+        timeout-minutes: 15
+        run: |
+          mkdir -p bin ../../package
+          cp -R ../release/work/build-macos-$ARCH/dist/. bin/
+          cp ../../server/scrcpy-server bin/
+          chmod +x bin/scrcpy bin/adb
+          printf '{"Repo":"%s","Version":"%s","Built":"%s"}\n' "$GITHUB_REPOSITORY" "$VERSION" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > update.json
+          python -m pip install --quiet -r requirements.txt pyinstaller
+          pyinstaller --noconfirm --clean scrcpy-monitor.spec
+          ditto -c -k --sequesterRsrc --keepParent "dist/Scrcpy Monitor.app" "../../package/scrcpy-monitor-macos-$ARCH-$VERSION.zip"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-macos
+          path: package/*.zip
+          if-no-files-found: error
+          overwrite: true
+
+      - uses: actions/checkout@v6
+        with:
+          path: pipeline
+
+      - name: Smoke test
+        timeout-minutes: 25
+        run: |
+          python -m pip install --quiet pyobjc-framework-Quartz
+          python pipeline/monitor-tests/smoke.py package/*.zip --output results
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: results-smoke-macos
+          path: results
+          overwrite: true
+
+  package-macos-retry:
+    name: Build and smoke test (macOS, second attempt)
+    needs: [source, build-server, package-macos]
+    if: ${{ !cancelled() && !contains(fromJSON('["success", "skipped"]'), needs.package-macos.result) && !needs.package-macos.outputs.started }}
+    runs-on: macos-latest
+    timeout-minutes: 120
+    outputs: *macos-outputs
+    env: *package-macos-env
+    steps: *package-macos-steps
+
+  cases-macos:
+    name: Unit, sanity and regression tests (macOS)
+    needs: source
+    runs-on: macos-latest
+    timeout-minutes: 150
+    outputs: *macos-outputs
+    env: &cases-macos-env
+      MONITOR_WORK: /tmp/mw
+      PYTHONDONTWRITEBYTECODE: '1'
+      VERSION: ${{ needs.source.outputs.version }}
+    steps: &cases-macos-steps
+      - name: Start
+        id: begin
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v6
+
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          path: source
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: Install test tools
+        timeout-minutes: 15
+        run: |
+          mkdir -p "$MONITOR_WORK"
+          python -m pip install --quiet -r source/monitor-py/requirements.txt psutil pillow
+          brew install --quiet ffmpeg
+
+      - name: Unit tests
+        timeout-minutes: 15
+        working-directory: source/monitor-py
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -m compileall -q scrcpy_monitor main.py
+          python -m unittest discover -s tests -v
+
+      - name: Sanity test
+        if: ${{ !cancelled() }}
+        timeout-minutes: 30
+        run: python monitor-tests/regression.py --suite sanity --source source --version "$VERSION" --output results/sanity
+
+      - name: Regression test
+        if: ${{ !cancelled() }}
+        timeout-minutes: 75
+        run: python monitor-tests/regression.py --suite regression --source source --version "$VERSION" --output results/regression
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: results-cases-macos
+          path: results
+          overwrite: true
+
+  cases-macos-retry:
+    name: Unit, sanity and regression tests (macOS, second attempt)
+    needs: [source, cases-macos]
+    if: ${{ !cancelled() && !contains(fromJSON('["success", "skipped"]'), needs.cases-macos.result) && !needs.cases-macos.outputs.started }}
+    runs-on: macos-15-intel
+    timeout-minutes: 150
+    outputs: *macos-outputs
+    env: *cases-macos-env
+    steps: *cases-macos-steps
+
+  report:
+    name: Release decision
+    needs: [source, unit-tests, build-server, build-windows, build-linux, smoke-windows, smoke-linux, monitor-cases, package-macos, package-macos-retry, cases-macos, cases-macos-retry]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          pattern: results-*
+          path: results
+
+      - name: Fill in the workbook and decide
+        env:
+          VERSION: ${{ needs.source.outputs.version }}
+          SHA: ${{ needs.source.outputs.sha }}
+          REF: ${{ needs.source.outputs.ref }}
+          JOBS: ${{ toJSON(needs) }}
+        run: |
+          python -m pip install --quiet openpyxl
+          mkdir -p results
+          python monitor-tests/report.py results --output report --version "$VERSION" --commit "$SHA" --branch "$REF" --jobs "$JOBS"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: test-report
+          path: report
+          overwrite: true
