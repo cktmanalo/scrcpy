@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QFileDialog, QLabel, QMainWindow, QMenu, QMessage
                                QWidget)
 
 from . import logic
-from .screenrec import MacHotKeys, X11HotKeys, _flags
+from .screenrec import MacHotKeys, X11HotKeys, _flags, keep_timers_running
 from .system import IS_LINUX, IS_MAC, IS_WINDOWS, get_setting, log, open_path, set_setting
 
 RED = QColor(230, 30, 30)
@@ -352,6 +352,7 @@ class SnipPicker:
             active.setFocus()
             active.grabKeyboard()
             if not self.done:
+                keep_timers_running()
                 self.loop.exec()
         finally:
             self.done = True

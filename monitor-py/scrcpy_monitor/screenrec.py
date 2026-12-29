@@ -57,6 +57,11 @@ def _exclude_from_capture(widget):
             pass
 
 
+def keep_timers_running():
+    if IS_MAC:
+        QTimer.singleShot(1, lambda: None)
+
+
 def _qrect(rect):
     return QRect(rect[0], rect[1], rect[2], rect[3])
 
@@ -648,6 +653,7 @@ class AreaPicker:
             active.activateWindow()
             active.setFocus()
             active.grabKeyboard()
+            keep_timers_running()
             self.loop.exec()
         finally:
             self.done = True
@@ -1322,17 +1328,21 @@ class ScreenRecorder(QObject):
             return
         now = datetime.now()
         path = self.folder() / f'Screenshot_{now:%Y%m%d_%H%M%S}_{now.microsecond // 1000:03d}.png'
-        args, _ = logic.screen_capture_command(self.kind(), sources, area, False, [], str(path),
-                                               os.environ.get('DISPLAY', ':0'), shot=True)
+        if IS_MAC:
+            command = logic.mac_screenshot_command(sources, area, self.space.scale, str(path))
+        else:
+            args, _ = logic.screen_capture_command(self.kind(), sources, area, False, [], str(path),
+                                                   os.environ.get('DISPLAY', ':0'), shot=True)
+            command = [self.engine.tools.ffmpeg] + args
         hide = self.bar_captured() and not self.frame.bar_hidden
         if hide:
             self.frame.set_bar_hidden(True)
-        QTimer.singleShot(250 if hide else 0, self._safe(lambda: self._start_shot(args, path, hide)))
+        QTimer.singleShot(250 if hide else 0, self._safe(lambda: self._start_shot(command, path, hide)))
 
-    def _start_shot(self, args, path, hide):
+    def _start_shot(self, command, path, hide):
         try:
-            process = subprocess.Popen([self.engine.tools.ffmpeg] + args, stdin=subprocess.DEVNULL,
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, **hidden_kwargs())
+            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.PIPE, **hidden_kwargs())
         except OSError as error:
             self.notify(f'Could not take the screenshot: {error}', 'warning')
             self._restore_bar(hide)

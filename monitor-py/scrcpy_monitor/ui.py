@@ -658,6 +658,7 @@ class Controller(QObject):
         self.prompting = True
         try:
             box.activateWindow()
+            screenrec.keep_timers_running()
             return box.exec()
         finally:
             self.prompting = False
@@ -1150,6 +1151,7 @@ class Controller(QObject):
         self.prompting = True
         try:
             dialog.activateWindow()
+            screenrec.keep_timers_running()
             accepted = dialog.exec() == QDialog.DialogCode.Accepted
         finally:
             self.prompting = False
@@ -1197,6 +1199,7 @@ class Controller(QObject):
         self.prompting = True
         try:
             dialog.activateWindow()
+            screenrec.keep_timers_running()
             result = dialog.exec()
             address = dialog.address.text().strip()
             port_text = dialog.port.currentText().strip()

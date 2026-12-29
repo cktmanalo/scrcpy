@@ -55,7 +55,8 @@ def video_info(path):
     if code:
         raise CaseFailed(f'{Path(path).name} does not open: {text[-300:]}')
     data = json.loads(text)
-    code, errors = run(tool('ffmpeg'), '-v', 'error', '-xerror', '-i', path, '-f', 'null', '-')
+    timing = '-vsync' if PLATFORM == 'Linux' else '-fps_mode'
+    code, errors = run(tool('ffmpeg'), '-v', 'error', '-xerror', '-i', path, timing, 'vfr', '-f', 'null', '-')
     if code or errors:
         raise CaseFailed(f'{Path(path).name} does not play to the end: {errors[-300:]}')
     stream = data['streams'][0]

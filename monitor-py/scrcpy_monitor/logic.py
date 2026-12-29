@@ -696,6 +696,12 @@ def screen_capture_command(kind, sources, area, follow, encoder_args, output, di
     return args, {'box': box, 'width': width, 'height': height, 'x': x, 'y': y} if follow else None
 
 
+def mac_screenshot_command(sources, area, scale, output):
+    area = rect_intersect(area, rect_union(rect for _, rect in sources))
+    region = ','.join(str(round(value / scale)) for value in area)
+    return ['/usr/sbin/screencapture', '-x', '-C', '-t', 'png', f'-R{region}', output]
+
+
 def screen_merge_steps(parts, sizes, list_file, output, encoder_args):
     if len(set(sizes)) <= 1:
         lines = ["file '" + str(part).replace("'", "'\\''") + "'" for part in parts]

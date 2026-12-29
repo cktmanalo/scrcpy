@@ -767,6 +767,14 @@ class ScreenRecordTest(unittest.TestCase):
         self.assertIn('1:none', args)
         self.assertNotIn('crop', graph)
 
+    def test_mac_screenshot_command(self):
+        sources = [('1', (0, 0, 2880, 1800)), ('2', (-3840, 0, 3840, 2160))]
+        args = logic.mac_screenshot_command(sources, (200, 100, 1280, 720), 2, 's.png')
+        self.assertIn('-R100,50,640,360', args)
+        self.assertEqual(args[-1], 's.png')
+        args = logic.mac_screenshot_command(sources, (-4000, 0, 800, 600), 2, 's.png')
+        self.assertIn('-R-1920,0,320,300', args)
+
     def test_merge_steps(self):
         steps, lines = logic.screen_merge_steps(["a'b.mkv", 'c.mkv'], [(640, 480)] * 2, 'l.txt', 'o.mp4', [])
         self.assertEqual(lines, ["file 'a'\\''b.mkv'", "file 'c.mkv'"])
