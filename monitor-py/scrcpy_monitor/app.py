@@ -171,6 +171,8 @@ def main(argv=None):
         app = MonitorApplication(sys.argv[:1])
         app.setApplicationName('Scrcpy Monitor')
         app.setQuitOnLastWindowClosed(False)
+        if IS_MAC and app.platformName() == 'cocoa':
+            app.focusWindowChanged.disconnect()
 
     def fail(text):
         log(f'ERROR: {text}')

@@ -53,7 +53,7 @@ jobs:
           - runner: macos-latest
             arch: aarch64
             asset: arm64
-          - runner: macos-15-intel
+          - runner: macos-26-intel
             arch: x86_64
             asset: x86_64
     runs-on: ${{ matrix.runner }}
