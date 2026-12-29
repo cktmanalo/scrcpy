@@ -179,7 +179,11 @@ $mutexName = 'Local\scrcpy-monitor'
 
 function Write-Log([string]$Message) {
     $line = '{0:yyyy-MM-dd HH:mm:ss} {1}' -f (Get-Date), $Message
-    try { Add-Content -LiteralPath $script:LogPath -Value $line -Encoding UTF8 } catch { }
+    try {
+        $stream = [System.IO.File]::Open($script:LogPath, 'Append', 'Write', 'Read')
+        $writer = New-Object System.IO.StreamWriter($stream, [System.Text.Encoding]::UTF8)
+        try { $writer.WriteLine($line) } finally { $writer.Dispose() }
+    } catch { }
     try { Write-Host $line } catch { }
 }
 

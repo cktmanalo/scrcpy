@@ -604,6 +604,11 @@ def file_menu(t):
         m.menu('Open log')
         m.wait(lambda s: any(Path(p) == m.log_file for p in s['opened']), 15, 'the log to open')
         c.expect('Recording saved' in m.log(), 'the log does not show recent activity')
+        c.step('Record while another program has the log open')
+        with open(m.log_file, 'rb') as handle:
+            handle.read(1000)
+            m.record(P630, seconds=6)
+            m.stop_recording(P630)
     with t.case('REG-17') as c:
         c.step('Change the recordings folder and record')
         other = lab.root / 'other folder'
