@@ -351,6 +351,10 @@ sc_screen_render(struct sc_screen *screen, bool update_content_rect) {
     }
 
 end:
+    if (screen->record_control) {
+        sc_record_control_render(screen->record_control, screen->window,
+                                 renderer);
+    }
     sc_sdl_render_present(renderer);
 }
 
@@ -378,6 +382,14 @@ sc_screen_on_resize(struct sc_screen *screen, const SDL_WindowEvent *event) {
 
     assert(event->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED
             || event->type == SDL_EVENT_WINDOW_RESIZED);
+
+    if (screen->awaiting_first_frame) {
+        // A reused window may be resized before the first frame
+        if (event->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
+            sc_screen_render(screen, true);
+        }
+        return;
+    }
 
     if (event->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
         sc_screen_render(screen, true);
@@ -531,9 +543,11 @@ bool
 sc_screen_init(struct sc_screen *screen,
                const struct sc_screen_params *params) {
     screen->controller = params->controller;
+    screen->record_control = params->record_control;
 
     screen->resize_pending = false;
     screen->window_shown = false;
+    screen->frame_displayed = false;
     screen->paused = false;
     screen->resume_frame = NULL;
     screen->orientation = SC_ORIENTATION_0;
@@ -545,6 +559,9 @@ sc_screen_init(struct sc_screen *screen,
     screen->window_aspect_ratio_lock = params->window_aspect_ratio_lock;
     screen->render_fit = params->render_fit;
     screen->flex_display = params->flex_display;
+    screen->reconnect = params->reconnect;
+    screen->owns_window = true;
+    screen->awaiting_first_frame = false;
 
     screen->bg.r = (params->background_color >> 16) & 0xFF;
     screen->bg.g = (params->background_color >> 8) & 0xFF;
@@ -619,19 +636,23 @@ sc_screen_init(struct sc_screen *screen,
     }
 
     // The window will be positioned and sized on first video frame
-    screen->window =
-        sc_sdl_create_window(title, x, y, width, height, window_flags);
-    if (!screen->window) {
-        LOGE("Could not create window: %s", SDL_GetError());
-        goto error_destroy_fps_counter;
-    }
+    if (params->window) {
+        screen->window = params->window;
+    } else {
+        screen->window =
+            sc_sdl_create_window(title, x, y, width, height, window_flags);
+        if (!screen->window) {
+            LOGE("Could not create window: %s", SDL_GetError());
+            goto error_destroy_fps_counter;
+        }
 
-    // The window has been created with a size in logical units
-    struct sc_size size = {
-        .width = width,
-        .height = height,
-    };
-    sc_screen_set_window_size(screen, size);
+        // The window has been created with a size in logical units
+        struct sc_size size = {
+            .width = width,
+            .height = height,
+        };
+        sc_screen_set_window_size(screen, size);
+    }
 
     screen->renderer = SDL_CreateRenderer(screen->window, NULL);
     if (!screen->renderer) {
@@ -767,6 +788,15 @@ sc_screen_init(struct sc_screen *screen,
             // Capture mouse immediately if video mirroring is disabled
             sc_mouse_capture_set_active(&screen->mc, true);
         }
+    } else if (params->window) {
+        // The reused window is already shown, keep it until the first frame
+        struct sc_size window_size = sc_screen_get_window_size(screen);
+        screen->content_size.width = MAX(1, window_size.width);
+        screen->content_size.height = MAX(1, window_size.height);
+        screen->frame_size = screen->content_size;
+        screen->awaiting_first_frame = true;
+        screen->window_shown = true;
+        sc_screen_render(screen, true);
     }
 
     return true;
@@ -781,7 +811,9 @@ error_destroy_renderer:
 #endif
     SDL_DestroyRenderer(screen->renderer);
 error_destroy_window:
-    SDL_DestroyWindow(screen->window);
+    if (!params->window) {
+        SDL_DestroyWindow(screen->window);
+    }
 error_destroy_fps_counter:
     sc_fps_counter_destroy(&screen->fps_counter);
 error_destroy_frame_buffer:
@@ -831,10 +863,46 @@ sc_screen_show_initial_window(struct sc_screen *screen) {
     sc_screen_update_content_rect(screen);
 }
 
+static void
+sc_screen_show_reused_window(struct sc_screen *screen) {
+    screen->awaiting_first_frame = false;
+
+    if (is_windowed(screen)) {
+        struct sc_size window_size = sc_screen_get_window_size(screen);
+        struct sc_size size =
+            sc_screen_get_optimal_size(screen, window_size,
+                                       screen->content_size, true);
+
+        if (screen->flex_display
+                && size.width == screen->content_size.width
+                && size.height == screen->content_size.height) {
+            sc_screen_track_resize(screen, size);
+        }
+
+        set_aspect_ratio(screen, screen->content_size);
+        sc_screen_set_window_size(screen, size);
+    } else {
+        screen->windowed_content_size = screen->content_size;
+        screen->resize_pending = true;
+    }
+
+    if (screen->req.start_fps_counter) {
+        sc_fps_counter_start(&screen->fps_counter);
+    }
+
+    sc_screen_update_content_rect(screen);
+}
+
 void
 sc_screen_hide_window(struct sc_screen *screen) {
     sc_sdl_hide_window(screen->window);
     screen->window_shown = false;
+}
+
+SDL_Window *
+sc_screen_release_window(struct sc_screen *screen) {
+    screen->owns_window = false;
+    return screen->window;
 }
 
 void
@@ -882,7 +950,9 @@ sc_screen_destroy(struct sc_screen *screen) {
     // Hardware frames may depend on resources owned by the renderer, so all
     // frames must be released before this point
     SDL_DestroyRenderer(screen->renderer);
-    SDL_DestroyWindow(screen->window);
+    if (screen->owns_window) {
+        SDL_DestroyWindow(screen->window);
+    }
     sc_fps_counter_destroy(&screen->fps_counter);
     sc_mutex_destroy(&screen->mutex);
 
@@ -1221,6 +1291,20 @@ sc_disconnect_on_timeout(struct sc_disconnect *d, void *userdata) {
 
 bool
 sc_screen_handle_event(struct sc_screen *screen, const SDL_Event *event) {
+    if (screen->record_control) {
+        bool render;
+        bool handle_mouse = screen->window_shown
+                         && !sc_screen_is_relative_mode(screen);
+        if (sc_record_control_handle_event(screen->record_control,
+                                           screen->window, event,
+                                           handle_mouse, &render)) {
+            if (render && screen->window_shown) {
+                sc_screen_render(screen, false);
+            }
+            return true;
+        }
+    }
+
     switch (event->type) {
         case SC_EVENT_OPEN_WINDOW: {
             struct sc_size *size = event->user.data1;
@@ -1230,7 +1314,11 @@ sc_screen_handle_event(struct sc_screen *screen, const SDL_Event *event) {
             free(size);
             screen->content_size = get_oriented_size(screen->frame_size,
                                                      screen->orientation);
-            sc_screen_show_initial_window(screen);
+            if (screen->awaiting_first_frame) {
+                sc_screen_show_reused_window(screen);
+            } else {
+                sc_screen_show_initial_window(screen);
+            }
 
             if (sc_screen_is_relative_mode(screen)) {
                 // Capture mouse on start
@@ -1246,6 +1334,7 @@ sc_screen_handle_event(struct sc_screen *screen, const SDL_Event *event) {
                 LOGE("Frame update failed");
                 return false;
             }
+            screen->frame_displayed = true;
             return true;
         }
         case SDL_EVENT_WINDOW_EXPOSED:
@@ -1289,6 +1378,14 @@ sc_screen_handle_event(struct sc_screen *screen, const SDL_Event *event) {
             sc_texture_reset(&screen->tex);
             sc_screen_render(screen, true);
 
+            if (screen->reconnect) {
+                // The caller keeps the window open and waits for the device
+                if (sc_screen_is_relative_mode(screen)) {
+                    sc_mouse_capture_set_active(&screen->mc, false);
+                }
+                return true;
+            }
+
             sc_tick deadline = sc_tick_now() + SC_TICK_FROM_SEC(2);
             static const struct sc_disconnect_callbacks cbs = {
                 .on_icon_loaded = sc_disconnect_on_icon_loaded,
@@ -1301,6 +1398,13 @@ sc_screen_handle_event(struct sc_screen *screen, const SDL_Event *event) {
             }
 
             return true;
+    }
+
+    if (screen->awaiting_first_frame
+            && event->type != SDL_EVENT_GAMEPAD_ADDED
+            && event->type != SDL_EVENT_GAMEPAD_REMOVED) {
+        // The device content is not known yet, ignore input
+        return true;
     }
 
     if (sc_screen_is_relative_mode(screen)

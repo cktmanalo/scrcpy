@@ -11,6 +11,7 @@
 
 #include "util/log.h"
 #include "util/str.h"
+#include "util/tick.h"
 
 /** Downcast packet sinks to recorder */
 #define DOWNCAST_VIDEO(SINK) \
@@ -295,6 +296,7 @@ sc_recorder_process_packets(struct sc_recorder *recorder) {
     // We can write a video packet only once we received the next one so that
     // we can set its duration (next_pts - current_pts)
     AVPacket *video_pkt_previous = NULL;
+    sc_tick clock_offset = INT64_MAX;
 
     bool error = false;
 
@@ -391,6 +393,8 @@ sc_recorder_process_packets(struct sc_recorder *recorder) {
         if (video_pkt) {
             video_pkt->pts -= pts_origin;
             video_pkt->dts = video_pkt->pts;
+            clock_offset = MIN(clock_offset,
+                               sc_tick_uptime() - SC_TICK_FROM_US(video_pkt->pts));
 
             if (video_pkt_previous) {
                 // we now know the duration of the previous packet
@@ -414,6 +418,8 @@ sc_recorder_process_packets(struct sc_recorder *recorder) {
         if (audio_pkt) {
             audio_pkt->pts -= pts_origin;
             audio_pkt->dts = audio_pkt->pts;
+            clock_offset = MIN(clock_offset,
+                               sc_tick_uptime() - SC_TICK_FROM_US(audio_pkt->pts));
 
             bool ok = sc_recorder_write_audio(recorder, audio_pkt);
             if (!ok) {
@@ -429,8 +435,9 @@ sc_recorder_process_packets(struct sc_recorder *recorder) {
 
     // Write the last video packet
     if (video_pkt_previous) {
-        // assign an arbitrary duration to the last packet
-        video_pkt_previous->duration = 100000;
+        int64_t end_pts = SC_TICK_TO_US(sc_tick_uptime() - clock_offset);
+        video_pkt_previous->duration =
+            MAX(100000, end_pts - video_pkt_previous->pts);
         bool ok = sc_recorder_write_video(recorder, video_pkt_previous);
         if (!ok) {
             // failing to write the last frame is not very serious, no
@@ -839,6 +846,7 @@ bool
 sc_recorder_start(struct sc_recorder *recorder) {
     bool ok = sc_recorder_open_output_file(recorder);
     if (!ok) {
+        LOGE("Recording failed to %s", recorder->filename);
         return false;
     }
 

@@ -22,4 +22,7 @@ typedef int64_t sc_tick;
 sc_tick
 sc_tick_now(void);
 
+sc_tick
+sc_tick_uptime(void);
+
 #endif

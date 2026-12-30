@@ -522,6 +522,12 @@ Set the target directory for pushing files to the device by drag & drop. It is p
 Default is "/sdcard/Download/".
 
 .TP
+.B \-\-reconnect
+Keep the window open when the device is disconnected (for example when it reboots), and mirror it again in the same window as soon as it is available.
+
+Closing the window stops waiting.
+
+.TP
 .BI "\-r, \-\-record " file
 Record screen to
 .IR file .
@@ -533,6 +539,13 @@ option if set, or by the file extension.
 .TP
 .B \-\-raw\-key\-events
 Inject key events for all input keys, and ignore text events.
+
+.TP
+.BI "\-\-record\-control " file
+Show a start/stop recording button in the window, for an external recorder.
+
+The recording state is read from the file ("1" when recording, "0" otherwise), and a click on the button (or MOD+e) writes "start" or "stop" to
+.IR file .request.
 
 .TP
 .BI "\-\-record\-format " format
@@ -568,7 +581,7 @@ Default is "letterbox", unless --flex-display is set, in which case it is "unsca
 
 .TP
 .B \-\-require\-audio
-By default, scrcpy mirrors only the video if audio capture fails on the device. This option makes scrcpy fail if audio is enabled but does not work.
+By default, scrcpy mirrors only the video if audio capture fails on the device or no audio output is available on the computer. This option makes scrcpy fail if audio is enabled but does not work.
 
 .TP
 .BI "\-s, \-\-serial " number
@@ -796,6 +809,10 @@ Unpause display
 .TP
 .B MOD+Shift+r
 Reset video capture/encoding
+
+.TP
+.B MOD+e
+Request to start/stop the external recording (with \-\-record\-control)
 
 .TP
 .B MOD+g

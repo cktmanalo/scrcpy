@@ -22,6 +22,8 @@ enum {
     SC_EVENT_AOA_OPEN_ERROR,
     SC_EVENT_DISCONNECTED_ICON_LOADED,
     SC_EVENT_DISCONNECTED_TIMEOUT,
+    SC_EVENT_RECONNECT_PROBE_DONE,
+    SC_EVENT_RECORD_CONTROL_POLL,
 };
 
 bool
@@ -51,5 +53,9 @@ sc_main_thread_stop(void);
 void
 sc_set_windows_ctrl_c_handler(void);
 #endif
+
+// Accept new runnables again after sc_main_thread_stop()
+void
+sc_main_thread_restart(void);
 
 #endif

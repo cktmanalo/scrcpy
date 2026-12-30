@@ -11,9 +11,10 @@ enabled by default:
  - For **Android 10 or earlier**, audio cannot be captured and is automatically
    disabled.
 
-If audio capture fails, then mirroring continues with video only (since audio is
-enabled by default, it is not acceptable to make scrcpy fail if it is not
-available), unless `--require-audio` is set.
+If audio capture fails, or if no audio output is available on the computer, then
+mirroring continues with video only (since audio is enabled by default, it is not
+acceptable to make scrcpy fail if it is not available), unless `--require-audio`
+is set.
 
 
 ## No audio
