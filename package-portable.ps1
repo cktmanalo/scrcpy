@@ -16,12 +16,15 @@
 .EXAMPLE
     .\package-portable.ps1 -NoBuild -AdbDir C:\platform-tools
 .EXAMPLE
+    .\package-portable.ps1 -MsysSystem UCRT64
+.EXAMPLE
     .\package-portable.ps1 -Publish -Notes 'Fix recording after reboot'
 #>
 [CmdletBinding()]
 param(
     [string]$BuildDir = 'x',
     [string]$MsysRoot = 'D:\msys64',
+    [ValidateSet('MINGW64', 'UCRT64')][string]$MsysSystem = 'MINGW64',
     [string]$AdbDir = (Join-Path $env:LOCALAPPDATA 'Android\Sdk\platform-tools'),
     [string]$OutDir = 'dist',
     [string]$UpdateRepo = 'cktmanalo/scrcpy',
@@ -36,12 +39,13 @@ $ErrorActionPreference = 'Stop'
 
 $root = $PSScriptRoot
 $bash = Join-Path $MsysRoot 'usr\bin\bash.exe'
-$mingwBin = Join-Path $MsysRoot 'mingw64\bin'
+$msysPrefix = $MsysSystem.ToLowerInvariant()
+$mingwBin = Join-Path $MsysRoot "$msysPrefix\bin"
 $buildPath = if ([System.IO.Path]::IsPathRooted($BuildDir)) { $BuildDir } else { Join-Path $root $BuildDir }
 $outPath = if ([System.IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $root $OutDir }
 
 function Invoke-Msys([string]$Command) {
-    $env:MSYSTEM = 'MINGW64'
+    $env:MSYSTEM = $MsysSystem
     $env:CHERE_INVOKING = '1'
     Push-Location -LiteralPath $root
     try {
@@ -108,7 +112,7 @@ foreach ($file in 'adb.exe', 'AdbWinApi.dll', 'AdbWinUsbApi.dll') { Copy-Require
 $binaries = @((Join-Path $package 'scrcpy.exe'), (Join-Path $mingwBin 'ffmpeg.exe'), (Join-Path $mingwBin 'ffprobe.exe')) | ForEach-Object { ConvertTo-MsysPath $_ }
 $quoted = ($binaries | ForEach-Object { "'$_'" }) -join ' '
 $dlls = @(Invoke-Msys "ldd $quoted" | ForEach-Object {
-    if ($_ -match '=>\s+/mingw64/bin/(\S+\.dll)') { $Matches[1] }
+    if ($_ -match "=>\s+/$msysPrefix/bin/(\S+\.dll)") { $Matches[1] }
 } | Sort-Object -Unique)
 if ($dlls.Count -eq 0) { throw 'ldd found no MSYS2 DLL dependency.' }
 foreach ($dll in $dlls) { Copy-Required (Join-Path $mingwBin $dll) $package }

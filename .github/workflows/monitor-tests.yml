@@ -36,7 +36,7 @@ concurrency:
 
 env:
   UPSTREAM: https://github.com/Genymobile/scrcpy.git
-  LIBUSB: https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-libusb-1.0.30-1-any.pkg.tar.zst
+  LIBUSB: https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-libusb-1.0.30-1-any.pkg.tar.zst
 
 jobs:
   source:
@@ -195,15 +195,15 @@ jobs:
         id: msys2
         if: steps.cache.outputs.cache-hit != 'true'
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-meson
-            mingw-w64-x86_64-ninja
-            mingw-w64-x86_64-pkgconf
-            mingw-w64-x86_64-sdl3
-            mingw-w64-x86_64-ffmpeg
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-meson
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-sdl3
+            mingw-w64-ucrt-x86_64-ffmpeg
 
       - name: Install libusb
         if: steps.cache.outputs.cache-hit != 'true'
@@ -236,7 +236,7 @@ jobs:
           MSYS_ROOT: ${{ steps.msys2.outputs.msys2-location }}
         run: |
           git fetch --quiet --no-tags $env:UPSTREAM 'refs/tags/v*:refs/tags/v*'
-          .\package-portable.ps1 -NoBuild -MsysRoot $env:MSYS_ROOT -AdbDir "$env:ANDROID_HOME\platform-tools" -UpdateRepo $env:GITHUB_REPOSITORY
+          .\package-portable.ps1 -NoBuild -MsysRoot $env:MSYS_ROOT -MsysSystem UCRT64 -AdbDir "$env:ANDROID_HOME\platform-tools" -UpdateRepo $env:GITHUB_REPOSITORY
           New-Item -ItemType Directory -Force ..\package | Out-Null
           Copy-Item dist\*.zip ..\package
 
