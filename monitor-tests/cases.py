@@ -1166,6 +1166,18 @@ def start_options(t):
         check_header(file_of(lab, 'P630', folder))
         check_header(file_of(lab, 'T650p', folder), 360, 640)
         c.expect(not lab.videos(), 'recordings were saved in the default folder')
+        c.step('Start with --record while a device uses USB and Wi-Fi and the encoder of another is busy')
+        lab.change(P630, address=P630_WIFI, tcp=True, mdns=False)
+        lab.connect(P630_WIFI)
+        lab.change('SIM-T650P', encoder_busy=True, encoders_unlisted=True)
+        folder = lab.root / 'second start'
+        m.start(record=True, record_dir=folder)
+        m.mirrored(P630, T650)
+        m.recording(P630, T650, timeout=90)
+        time.sleep(6)
+        c.expect(not any(P630_WIFI in call for call in lab.calls('scrcpy.log')), 'one device was opened twice')
+        m.exit()
+        check_folder(lab, 2, folder)
 
 
 @scenario('regression', 'REG-47')
@@ -1617,8 +1629,22 @@ def adb_trouble(t):
             time.sleep(0.3)
         broken.unlink()
         c.note(f'slowest answer while adb hung: {m.slowest[0]:.1f} s')
-        c.expect(m.slowest[0] < (20 if IS_WINDOWS else 3), f'the window froze for {m.slowest[0]:.1f} s')
+        c.expect(m.slowest[0] < 3, f'the window froze for {m.slowest[0]:.1f} s')
         m.mirrored(P630, T650, timeout=90)
+        c.step('One device stops answering')
+        hung = lab.root / 'shell-hung'
+        hung.write_text('SIM-V660P')
+        add_v660(lab)
+        m.wait(lambda s: any(x['serial'] == V660 for x in s['sessions']), 60, 'the third device to be listed')
+        m.slowest = (0.0, '')
+        end = time.monotonic() + 15
+        while time.monotonic() < end:
+            m.state()
+            time.sleep(0.3)
+        hung.unlink()
+        c.note(f'slowest answer while a device hung: {m.slowest[0]:.1f} s')
+        c.expect(m.slowest[0] < 3, f'the window froze for {m.slowest[0]:.1f} s')
+        m.mirrored(P630, T650, V660, timeout=90)
         c.step('Exit while adb hangs')
         broken.write_text('4')
         time.sleep(1)

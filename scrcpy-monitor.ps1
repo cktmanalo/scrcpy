@@ -142,6 +142,11 @@ $script:Prompts = 0
 $script:ClocksReady = $false
 $script:CtrlCHelper = $null
 $script:AdbError = ''
+$script:AdbFailedSince = $null
+$script:DeviceJob = $null
+$script:DeviceList = ''
+$script:PropJobs = @{}
+$script:PriorityPending = $false
 
 if ($SendCtrlC) {
     Add-Type -Namespace ScrcpyMonitor -Name Console -MemberDefinition @'
@@ -380,18 +385,37 @@ function Invoke-Hidden([string]$FileName, [string[]]$Arguments, [int]$TimeoutMs 
 }
 
 function Invoke-Adb([string[]]$Arguments, [int]$TimeoutMs = 10000) {
+    if ($script:AdbFailedSince) { return '' }
     Invoke-Hidden $script:Adb $Arguments $TimeoutMs
 }
 
-function Read-AdbDevices {
-    $output = Invoke-Hidden $script:Adb @('devices') 10000 -IncludeStdErr
-    if ($output -notmatch '(?m)^List of devices attached') {
-        $script:AdbError = (($output -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }) -join ' ')
+function Test-DeviceListReady {
+    try {
+        if (-not $script:DeviceJob) { $script:DeviceJob = Start-AdbJob @('devices') }
+        $output = Complete-AdbJob $script:DeviceJob 10
+        if ($null -eq $output) { return $false }
+        if ($script:DeviceJob.Stale -and $output -match '(?m)^List of devices attached') {
+            $script:DeviceJob = $null
+            $script:DeviceJob = Start-AdbJob @('devices')
+            return $false
+        }
+    } catch {
+        Write-Log "$script:Adb devices failed: $($_.Exception.Message)"
+        $output = ''
+    }
+    $script:DeviceJob = $null
+    $script:DeviceList = $output
+    $true
+}
+
+function Read-AdbDevices([string]$Output) {
+    if ($Output -notmatch '(?m)^List of devices attached') {
+        $script:AdbError = (($Output -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }) -join ' ')
         if (-not $script:AdbError) { $script:AdbError = 'no answer from adb' }
         return $null
     }
     $devices = @{}
-    foreach ($line in ($output -split "`r?`n")) {
+    foreach ($line in ($Output -split "`r?`n")) {
         if ($line -match '^(\S+)\s+(device|offline|unauthorized|recovery|sideload|bootloader|authorizing|connecting|no permissions.*)$') {
             $devices[$Matches[1]] = $Matches[2]
         }
@@ -411,7 +435,8 @@ function Test-AdbStarted {
 }
 
 function Get-AdbDevices {
-    $devices = Read-AdbDevices
+    if ($script:AdbFailedSince) { return @{} }
+    $devices = Read-AdbDevices (Invoke-Hidden $script:Adb @('devices') 10000 -IncludeStdErr)
     if ($null -eq $devices) { return @{} }
     $devices
 }
@@ -425,7 +450,7 @@ function Test-DropHold($Session, [datetime]$Now) {
 
 function Get-MonitoredDevices {
     $now = Get-Date
-    $devices = Read-AdbDevices
+    $devices = Read-AdbDevices $script:DeviceList
     if ($null -eq $devices) {
         if (-not $script:AdbFailedSince) {
             $script:AdbFailedSince = $now
@@ -474,6 +499,51 @@ function Get-ConnectionType([string]$DeviceSerial) {
 
 function Get-DeviceProp([string]$DeviceSerial, [string]$Name) {
     (Invoke-Adb @('-s', $DeviceSerial, 'shell', 'getprop', $Name) 5000).Trim()
+}
+
+function Read-DeviceProps([string]$DeviceSerial, [string[]]$Names) {
+    if ($script:AdbFailedSince) { return $null }
+    $values = @{}
+    foreach ($name in $Names) {
+        $key = "$DeviceSerial $name"
+        $job = $script:PropJobs[$key]
+        if ($job -and ((Get-Date) - $job.StartedAt).TotalSeconds -ge 10 + 2 * $PollSeconds) {
+            Stop-PropJob $key
+            $job = $null
+        }
+        if (-not $job) {
+            try {
+                $job = Start-AdbJob @('-s', $DeviceSerial, 'shell', 'getprop', $name)
+            } catch {
+                Write-Log "[$DeviceSerial] Could not read ${name}: $($_.Exception.Message)"
+                $job = @{ Process = $null; StartedAt = Get-Date; Value = '' }
+            }
+            $script:PropJobs[$key] = $job
+        }
+        if ($null -eq $job.Value) { $job.Value = Complete-AdbJob $job 5 -OutputOnly }
+        if ($null -ne $job.Value) { $values[$name] = $job.Value }
+    }
+    if ($values.Count -lt $Names.Count) { return $null }
+    foreach ($name in $Names) { $script:PropJobs.Remove("$DeviceSerial $name") }
+    $values
+}
+
+function Stop-PropJob([string]$Key) {
+    $job = $script:PropJobs[$Key]
+    if (-not $job) { return }
+    $script:PropJobs.Remove($Key)
+    Stop-AdbJob $job
+}
+
+function Stop-AdbJob($Job) {
+    if (-not $Job -or -not $Job.Process) { return }
+    try { if (-not $Job.Process.HasExited) { $Job.Process.Kill() } } catch { }
+    Close-RedirectedProcess $Job.Process
+}
+
+function Test-JobPending {
+    $jobs = @($script:PropJobs.Values) + @($script:Sessions.Values | ForEach-Object { $_.EncoderJob })
+    [bool]@($jobs | Where-Object { $_ -and $null -eq $_.Value -and ((Get-Date) - $_.StartedAt).TotalSeconds -lt 3 }).Count
 }
 
 function ConvertTo-SafeName([string]$Name) {
@@ -587,11 +657,10 @@ function Test-VideoFile([string]$Path) {
     [double]::TryParse($duration, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$value) -and $value -gt 0
 }
 
-function Get-SoftwareEncoder([string]$DeviceSerial) {
+function Get-SoftwareEncoder([string]$DeviceSerial, [string]$Output, [string]$SdkVersion) {
     $codec = Get-RecordCodec
-    $output = Invoke-Hidden $script:Scrcpy @('-s', $DeviceSerial, '--list-encoders') 30000 -ScrcpyEnvironment -IncludeStdErr
     $fallback = $null
-    foreach ($line in ($output -split "`r?`n")) {
+    foreach ($line in ($Output -split "`r?`n")) {
         if ($line -notmatch "--video-codec=$([regex]::Escape($codec))\s+--video-encoder=(\S+)" -or $line -match '\(alias') { continue }
         $encoder = $Matches[1]
         if ($line -match '\(sw\)') { return $encoder }
@@ -599,12 +668,12 @@ function Get-SoftwareEncoder([string]$DeviceSerial) {
     }
     if ($fallback) { return $fallback }
 
-    $tail = (($output -split "`r?`n") | Where-Object { $_ } | Select-Object -Last 5) -join ' | '
+    $tail = (($Output -split "`r?`n") | Where-Object { $_ } | Select-Object -Last 5) -join ' | '
     Write-Log "[$DeviceSerial] Could not list encoders: $tail"
     $known = @{ h264 = @('c2.android.avc.encoder', 'OMX.google.h264.encoder'); h265 = @('c2.android.hevc.encoder', $null) }
     if (-not $known.ContainsKey($codec)) { return $null }
     $sdk = 0
-    [void][int]::TryParse((Get-DeviceProp $DeviceSerial 'ro.build.version.sdk'), [ref]$sdk)
+    [void][int]::TryParse($SdkVersion, [ref]$sdk)
     if ($sdk -eq 0) { return $null }
     if ($sdk -ge 29) { return $known[$codec][0] }
     $known[$codec][1]
@@ -777,6 +846,7 @@ function New-Session([string]$DeviceSerial, [string]$State) {
         MissingSince       = $null
         GoneSince          = $null
         PowerWatch         = $null
+        EncoderJob         = $null
         NextPowerWatch     = Get-Date
         RestartingAt       = $null
         PoweringOff        = $false
@@ -821,6 +891,7 @@ function New-Session([string]$DeviceSerial, [string]$State) {
 function Set-DeviceState($Session, [string]$State) {
     if ($State -eq $Session.LastState) { return }
     Write-Log "[$($Session.Serial)] adb state: $State"
+    foreach ($key in @($script:PropJobs.Keys | Where-Object { $_.StartsWith("$($Session.Serial) ") })) { Stop-PropJob $key }
     if ($State -eq 'device') {
         $script:WifiSerials.Remove($Session.Serial)
         $Session.RestartingAt = $null
@@ -858,10 +929,15 @@ function Invoke-ControlRequests {
 
 function Test-DeviceReady($Session, $Devices) {
     if (-not $Devices.ContainsKey($Session.Serial) -or $Devices[$Session.Serial] -ne 'device') { return $false }
-    if ((Get-DeviceProp $Session.Serial 'sys.boot_completed') -ne '1') { return $false }
+    $names = @('sys.boot_completed')
+    if (-not $Session.Name) { $names += 'ro.product.model' }
+    if ((Get-ConnectionType $Session.Serial) -eq 'Wi-Fi' -and -not $script:WifiSerials[$Session.Serial]) { $names += 'ro.serialno' }
+    $props = Read-DeviceProps $Session.Serial $names
+    if ($null -eq $props -or $props['sys.boot_completed'] -ne '1') { return $false }
+    if ($props['ro.serialno']) { $script:WifiSerials[$Session.Serial] = $props['ro.serialno'] }
     if (-not $Session.BootedAt) { $Session.BootedAt = Get-Date }
     if (-not $Session.Name) {
-        $model = Get-DeviceProp $Session.Serial 'ro.product.model'
+        $model = $props['ro.product.model']
         $Session.Name = if ($model) { $model } else { $Session.Serial }
         $Session.Title = if ($model) { "$model ($($Session.Serial))" } else { $Session.Serial }
     }
@@ -1065,7 +1141,14 @@ function Update-Display($Session, $Devices, [ref]$Ready) {
             if ($now -ge $Session.NextWake) {
                 $Session.NextWake = $now.AddSeconds(10)
                 Write-Log "[$($Session.Serial)] No video yet; waking the device screen."
-                [void](Invoke-Adb @('-s', $Session.Serial, 'shell', 'case $(dumpsys power) in *mWakefulness=Asleep*|*mWakefulness=Dozing*) input keyevent KEYCODE_POWER;; esac') 3000)
+                $key = "$($Session.Serial) wake"
+                Stop-PropJob $key
+                try {
+                    $script:PropJobs[$key] = Start-AdbJob @('-s', $Session.Serial, 'shell', 'case $(dumpsys power) in *mWakefulness=Asleep*|*mWakefulness=Dozing*) input keyevent KEYCODE_POWER;; esac')
+                    $script:PropJobs[$key].Value = ''
+                } catch {
+                    Write-Log "[$($Session.Serial)] Could not wake the device screen: $($_.Exception.Message)"
+                }
             }
             return
         }
@@ -1289,16 +1372,12 @@ function Update-Recorder($Session, $Devices, [ref]$Ready) {
             Write-Log "[$($Session.Serial)] Recorder did not start recording within 20s; retrying."
         } elseif ($encoderFailed) {
             Remove-RecorderPart $Session
-            $encoder = Get-SoftwareEncoder $Session.Serial
-            if ($encoder) {
-                $Session.SoftwareEncoder = $encoder
-                Set-CachedEncoder $Session.Serial $Session.Name $encoder
-                $Session.NextRecordAttempt = $now
-                Write-Log "[$($Session.Serial)] Hardware encoder busy; recording with software encoder $encoder."
-            } else {
+            try {
+                $Session.EncoderJob = Start-AdbJob @('-s', $Session.Serial, '--list-encoders') $script:Scrcpy -ScrcpyEnvironment
+            } catch {
                 $Session.RecorderFailures++
                 $Session.NextRecordAttempt = $now.AddSeconds([Math]::Min(5 * $Session.RecorderFailures, 30))
-                Write-Log "[$($Session.Serial)] Hardware encoder busy and no software encoder found yet; retrying."
+                Write-Log "[$($Session.Serial)] Could not list encoders: $($_.Exception.Message)"
             }
         } elseif ($exitCode -eq 1) {
             if ($ranSeconds -ge 30) { $Session.RecorderFailures = 0 }
@@ -1316,6 +1395,26 @@ function Update-Recorder($Session, $Devices, [ref]$Ready) {
             $Session.BootedAt = $null
             $Session.NextRecordAttempt = $now
             Write-Log "[$($Session.Serial)] Recorder exited with code $exitCode; recording resumes in a new part when the device is ready."
+        }
+    }
+
+    if ($Session.EncoderJob) {
+        $job = $Session.EncoderJob
+        if ($null -eq $job.Value) { $job.Value = Complete-AdbJob $job 30 }
+        if ($null -eq $job.Value) { return }
+        $props = Read-DeviceProps $Session.Serial @('ro.build.version.sdk')
+        if ($null -eq $props) { return }
+        $Session.EncoderJob = $null
+        $encoder = Get-SoftwareEncoder $Session.Serial $job.Value $props['ro.build.version.sdk']
+        if ($encoder) {
+            $Session.SoftwareEncoder = $encoder
+            Set-CachedEncoder $Session.Serial $Session.Name $encoder
+            $Session.NextRecordAttempt = $now
+            Write-Log "[$($Session.Serial)] Hardware encoder busy; recording with software encoder $encoder."
+        } else {
+            $Session.RecorderFailures++
+            $Session.NextRecordAttempt = $now.AddSeconds([Math]::Min(5 * $Session.RecorderFailures, 30))
+            Write-Log "[$($Session.Serial)] Hardware encoder busy and no software encoder found yet; retrying."
         }
     }
 
@@ -2004,33 +2103,32 @@ function Invoke-Requests {
     }
 }
 
-function Start-AdbJob([string[]]$Arguments) {
-    $psi = New-HiddenStartInfo $script:Adb (ConvertTo-ArgumentString $Arguments)
+function Start-AdbJob([string[]]$Arguments, [string]$FileName = $script:Adb, [switch]$ScrcpyEnvironment) {
+    $psi = New-HiddenStartInfo $FileName (ConvertTo-ArgumentString $Arguments) -ScrcpyEnvironment:$ScrcpyEnvironment
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $process = [System.Diagnostics.Process]::Start($psi)
-    @{ Process = $process; Output = $process.StandardOutput.ReadToEndAsync(); Error = $process.StandardError.ReadToEndAsync(); StartedAt = Get-Date }
+    @{ Process = $process; Output = $process.StandardOutput.ReadToEndAsync(); Error = $process.StandardError.ReadToEndAsync(); StartedAt = Get-Date; Value = $null; Stale = $false }
 }
 
-function Complete-AdbJob($Job, [int]$TimeoutSeconds = 20) {
+function Complete-AdbJob($Job, [int]$TimeoutSeconds = 20, [switch]$OutputOnly) {
     if (-not $Job.Process.HasExited) {
         if (((Get-Date) - $Job.StartedAt).TotalSeconds -lt $TimeoutSeconds) { return $null }
         try { $Job.Process.Kill(); [void]$Job.Process.WaitForExit(2000) } catch { }
     }
     $text = ''
     if ($Job.Output.Wait(1000)) { $text += $Job.Output.Result }
-    if ($Job.Error.Wait(1000)) { $text += $Job.Error.Result }
+    if (-not $OutputOnly -and $Job.Error.Wait(1000)) { $text += $Job.Error.Result }
     Close-RedirectedProcess $Job.Process
     $text.Trim()
 }
 
 function Stop-AdbJobs {
-    foreach ($job in @(@($script:Connects) + @($script:Discovery) | Where-Object { $_ })) {
-        try { if (-not $job.Process.HasExited) { $job.Process.Kill() } } catch { }
-        Close-RedirectedProcess $job.Process
-    }
+    foreach ($job in @(@($script:Connects) + @($script:Discovery) + @($script:DeviceJob) + @($script:PropJobs.Values))) { Stop-AdbJob $job }
     $script:Connects.Clear()
     $script:Discovery = $null
+    $script:DeviceJob = $null
+    $script:PropJobs.Clear()
     Stop-Probe
 }
 
@@ -2049,24 +2147,37 @@ function Start-Connect([string]$Address, [bool]$Manual) {
 
 function Update-Connects($Devices) {
     foreach ($job in @($script:Connects)) {
-        $output = Complete-AdbJob $job
-        if ($null -eq $output) { continue }
-        $script:Connects.Remove($job)
-        Write-Log "adb connect $($job.Address): $output"
+        if ($null -eq $job.Value) {
+            $job.Value = Complete-AdbJob $job
+            if ($null -eq $job.Value) { continue }
+            Write-Log "adb connect $($job.Address): $($job.Value)"
+        }
+        $output = $job.Value
         $connected = $output -match '^(already )?connected to '
+        $usb = @()
+        $hardware = $null
+        if ($connected -and -not $job.Manual -and $output -notmatch '^already') {
+            $usb = @($Devices.Keys | Where-Object { $Devices[$_] -eq 'device' -and (Get-ConnectionType $_) -eq 'USB' -and -not $script:MovedUsb.ContainsKey($_) -and -not ($script:Sessions.ContainsKey($_) -and $script:Sessions[$_].UserClosed) -and -not $script:ClosedSerials.ContainsKey($_) })
+            if ($usb.Count -and -not $script:AdbFailedSince) {
+                $props = Read-DeviceProps $job.Address @('ro.serialno')
+                if ($null -eq $props) {
+                    $Devices.Remove($job.Address)
+                    continue
+                }
+                $hardware = $props['ro.serialno']
+            }
+        }
+        $script:Connects.Remove($job)
         $attempt = $script:ConnectAttempts[$job.Address]
         $failures = if ($connected) { 0 } elseif ($attempt) { $attempt.Failures + 1 } else { 1 }
         $script:ConnectAttempts[$job.Address] = @{ At = Get-Date; Failures = $failures }
-        if ($connected -and -not $job.Manual -and $output -notmatch '^already') {
-            $usb = @($Devices.Keys | Where-Object { $Devices[$_] -eq 'device' -and (Get-ConnectionType $_) -eq 'USB' -and -not $script:MovedUsb.ContainsKey($_) -and -not ($script:Sessions.ContainsKey($_) -and $script:Sessions[$_].UserClosed) -and -not $script:ClosedSerials.ContainsKey($_) })
-            if ($usb.Count -and $usb -contains (Get-DeviceProp $job.Address 'ro.serialno')) {
-                Write-Log "$($job.Address) is a device already connected over USB; disconnecting the Wi-Fi connection."
-                [void](Invoke-Adb @('disconnect', $job.Address) 5000)
-                $Devices.Remove($job.Address)
-                Remove-KnownWifi $job.Address
-                $script:DiscoveryRetry[$job.Address] = (Get-Date).AddMinutes(10)
-                continue
-            }
+        if ($hardware -and $usb -contains $hardware) {
+            Write-Log "$($job.Address) is a device already connected over USB; disconnecting the Wi-Fi connection."
+            [void](Invoke-Adb @('disconnect', $job.Address) 5000)
+            $Devices.Remove($job.Address)
+            Remove-KnownWifi $job.Address
+            $script:DiscoveryRetry[$job.Address] = (Get-Date).AddMinutes(10)
+            continue
         }
         if (-not $job.Manual) { continue }
         $moving = @($script:Sessions.Values | Where-Object { $_.MovedTo -eq 'Wi-Fi' -and $_.MoveAddress -eq $job.Address }) | Select-Object -First 1
@@ -2331,6 +2442,7 @@ function Invoke-Tick {
     Update-Combines
     Update-Labels
     Update-CombineHandovers
+    if (-not (Test-DeviceListReady)) { return }
 
     $now = Get-Date
     $devices = Get-MonitoredDevices
@@ -2367,7 +2479,7 @@ function Invoke-Tick {
     foreach ($deviceSerial in $targets) {
         if ($script:RemovedSerials.Contains($deviceSerial) -or $script:ClosedSerials.ContainsKey($deviceSerial)) { continue }
         $session = if ($script:Sessions.ContainsKey($deviceSerial)) { $script:Sessions[$deviceSerial] } else { New-Session $deviceSerial $devices[$deviceSerial] }
-        if ($session.PendingAction -and -not $session.Stopping) { Invoke-PendingAction $session }
+        if ($session.PendingAction -and -not $session.Stopping -and -not $script:AdbFailedSince) { Invoke-PendingAction $session }
         if ($session.UserClosed) { continue }
 
         $state = if ($devices.ContainsKey($deviceSerial)) { $devices[$deviceSerial] } else { 'missing' }
@@ -2411,6 +2523,7 @@ function Invoke-Tick {
             Stop-Display $session
             continue
         }
+        if ($script:PriorityPending -and -not $session.Display -and -not $session.Recording) { continue }
         if ($session.RecordPending -and $state -eq 'device') {
             $session.RecordPending = $false
             Start-Recording $session
@@ -5504,7 +5617,7 @@ function Stop-Monitor {
     }
     try {
         Invoke-Safely { Stop-AdbJobs }
-        foreach ($session in @($script:Sessions.Values)) { Invoke-Safely { Stop-PowerWatch $session } }
+        foreach ($session in @($script:Sessions.Values)) { Invoke-Safely { Stop-PowerWatch $session; Stop-AdbJob $session.EncoderJob } }
         foreach ($session in @($script:Sessions.Values)) { Invoke-Safely { Stop-Recording $session } }
         Invoke-Safely { Stop-AllDeviceLogs }
         Invoke-Safely { Close-ScreenRecorder }
@@ -5570,6 +5683,7 @@ function Save-RecordingsForSessionEnd([System.Windows.Forms.Form]$Form) {
 }
 
 function Request-Tick {
+    if ($script:DeviceJob) { $script:DeviceJob.Stale = $true }
     $script:Timer.Stop()
     $script:Timer.Interval = 100
     $script:Timer.Start()
@@ -5631,6 +5745,8 @@ function Close-Session($Session, [string]$Action) {
     Stop-Recording $Session
     if (-not $Session.MovedTo) { Stop-DeviceLog @($Session) }
     Stop-PowerWatch $Session
+    Stop-AdbJob $Session.EncoderJob
+    $Session.EncoderJob = $null
     if ($Session.Connector) {
         if (-not $Session.Connector.HasExited) { $Session.Connector.Kill() }
         $Session.Connector.Dispose()
@@ -5640,14 +5756,22 @@ function Close-Session($Session, [string]$Action) {
 }
 
 function Update-UsbPriority($Devices) {
+    $previous = $script:Standby.Clone()
     $script:Standby.Clear()
+    $script:PriorityPending = $false
     if ($Serial.Count) { return }
     $known = @(@($Devices.Keys) + @($script:Sessions.Keys) | Select-Object -Unique)
     if (-not @($known | Where-Object { (Get-ConnectionType $_) -eq 'USB' }).Count) { return }
     foreach ($address in @($known | Where-Object { (Get-ConnectionType $_) -eq 'Wi-Fi' })) {
         if (-not $script:WifiSerials.ContainsKey($address)) {
             if ($Devices[$address] -ne 'device') { continue }
-            $script:WifiSerials[$address] = Get-DeviceProp $address 'ro.serialno'
+            $props = Read-DeviceProps $address @('ro.serialno')
+            if ($null -eq $props) {
+                $script:PriorityPending = $true
+                foreach ($standby in @($previous.Keys | Where-Object { $_ -eq $address -or $previous[$_] -eq $address })) { $script:Standby[$standby] = $previous[$standby] }
+                continue
+            }
+            $script:WifiSerials[$address] = $props['ro.serialno']
         }
         $usbSerial = $script:WifiSerials[$address]
         if (-not $usbSerial -or $script:MovedUsb.ContainsKey($usbSerial)) { continue }
@@ -8305,7 +8429,6 @@ $script:DiscoveryRetry = @{}
 $script:ConnectAttempts = @{}
 $script:WifiSeen = New-Object System.Collections.Generic.HashSet[string]
 $script:LastDevices = @{}
-$script:AdbFailedSince = $null
 $script:DiscoveryStatus = 'Wi-Fi scan: waiting'
 $script:Probe = $null
 $script:ProbeRequested = $true
@@ -8394,7 +8517,7 @@ $script:Timer.add_Tick({
     $script:Timer.Stop()
     Invoke-Safely { Invoke-Tick }
     if (-not $script:Exiting) {
-        $script:Timer.Interval = $PollSeconds * 1000
+        $script:Timer.Interval = if ($script:DeviceJob) { 50 } elseif (Test-JobPending) { 100 } else { $PollSeconds * 1000 }
         $script:Timer.Start()
     }
 })

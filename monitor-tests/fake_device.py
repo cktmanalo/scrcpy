@@ -348,6 +348,9 @@ def adb(args):
     if command == 'logcat':
         return logcat(serial)
     if command == 'shell':
+        hung = LAB / 'shell-hung'
+        if hung.exists() and hung.read_text() == device.serial:
+            time.sleep(30)
         return shell(device, serial, ' '.join(args[1:]))
     note('unknown.log', ' '.join(args))
     return 0
@@ -511,6 +514,9 @@ def scrcpy(args):
         return 0
     note('scrcpy.log', json.dumps(args))
     if '--list-encoders' in args:
+        device, _ = find(args[args.index('-s') + 1])
+        if not device or device.data.get('encoders_unlisted'):
+            return 1
         say('[server] INFO: List of video encoders:')
         say("    --video-codec=h264 --video-encoder=OMX.google.h264.encoder    (sw)")
         return 0
