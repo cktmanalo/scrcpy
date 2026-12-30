@@ -71,6 +71,9 @@ def build_stage(source, target, version, fakes=None):
     else:
         shutil.copytree(source / 'monitor-py', target, ignore=shutil.ignore_patterns('__pycache__', 'tests'))
         shutil.copyfile(source / GUIDE, target / GUIDE)
+        (target / 'icons').mkdir()
+        for name in ('scrcpy.png', 'disconnected.png'):
+            shutil.copyfile(source / 'app/data' / name, target / 'icons' / name)
     (target / 'update.json').write_text(json.dumps(
         {'Repo': 'example/monitor-tests', 'Version': version, 'Built': '2020-01-01T00:00:00Z'}), encoding='utf-8')
     return target

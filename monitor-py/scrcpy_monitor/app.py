@@ -180,7 +180,8 @@ def main(argv=None):
             print(text, file=sys.stderr)
         else:
             from PySide6.QtWidgets import QMessageBox
-            QMessageBox.critical(None, 'Scrcpy Monitor', text)
+            from .dialogs import message_box
+            message_box(QMessageBox.Icon.Critical, 'Scrcpy Monitor', text).exec()
         return 1
 
     scrcpy = find_tool('scrcpy', 'SCRCPY', args.scrcpy)

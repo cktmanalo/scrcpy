@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (QFileDialog, QLabel, QMainWindow, QMenu, QMessage
                                QWidget)
 
 from . import logic
+from .dialogs import message_box
 from .screenrec import MacHotKeys, X11HotKeys, _flags, keep_timers_running
 from .system import IS_LINUX, IS_MAC, IS_WINDOWS, get_setting, log, open_path, set_setting
 
@@ -887,7 +888,7 @@ class SnipEditor(QMainWindow):
             Path(path).parent.mkdir(parents=True, exist_ok=True)
             save_image(self.flatten(), path)
         except Exception as error:
-            QMessageBox.warning(self, 'Snip', f'Could not save the snip:\n{error}')
+            message_box(QMessageBox.Icon.Warning, 'Snip', f'Could not save the snip:\n{error}', parent=self).exec()
             return False
         self.file_path = str(path)
         self.saved = self.current
@@ -903,7 +904,9 @@ class SnipEditor(QMainWindow):
             return
         target = logic.snip_save_path(path, chosen == jpeg)
         if target != path and os.path.exists(target):
-            answer = QMessageBox.question(self, 'Snip', f'{os.path.basename(target)} already exists. Replace it?')
+            answer = message_box(QMessageBox.Icon.Question, 'Snip',
+                                 f'{os.path.basename(target)} already exists. Replace it?',
+                                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, self).exec()
             if answer != QMessageBox.StandardButton.Yes:
                 return
         self.save_to(target)
@@ -920,8 +923,10 @@ class SnipEditor(QMainWindow):
             self.show_editor()
         buttons = (QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No |
                    QMessageBox.StandardButton.Cancel)
-        answer = QMessageBox.question(self, 'Snip', f'Save the changes to {os.path.basename(self.file_path)}?',
-                                      buttons, QMessageBox.StandardButton.Yes)
+        box = message_box(QMessageBox.Icon.Question, 'Snip', f'Save the changes to {os.path.basename(self.file_path)}?',
+                          buttons, self)
+        box.setDefaultButton(QMessageBox.StandardButton.Yes)
+        answer = box.exec()
         if answer == QMessageBox.StandardButton.Cancel:
             return False
         return answer == QMessageBox.StandardButton.No or self.save()

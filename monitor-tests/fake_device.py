@@ -438,6 +438,8 @@ def display(args, serial):
     close = LAB / 'close' / str(os.getpid())
     move = LAB / 'move' / str(os.getpid())
     app = QApplication(sys.argv[:1])
+    if sys.platform == 'darwin':
+        app.focusWindowChanged.disconnect()
 
     class Screen(QWidget):
         shown = False

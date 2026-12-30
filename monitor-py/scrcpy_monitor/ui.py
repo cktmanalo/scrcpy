@@ -8,10 +8,11 @@ from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QBrush, QColor, QCursor, QDesktopServices, QFont, QIcon, QKeySequence, QPalette
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout,
                                QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QMenuBar,
-                               QMessageBox, QPushButton, QScrollArea, QStatusBar, QStyle, QSystemTrayIcon,
+                               QMessageBox, QPushButton, QScrollArea, QStatusBar, QSystemTrayIcon,
                                QTextBrowser, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from . import logic, screenrec, snip, updater
+from .dialogs import default_icon, message_box
 from .system import (IS_LINUX, IS_MAC, IS_WINDOWS, SOURCE_DIR, find_resource, get_setting, log, mac_session_ending,
                      open_path, set_setting)
 
@@ -637,7 +638,7 @@ class Controller(QObject):
             icon = QIcon(str(path))
             if not icon.isNull():
                 return icon
-        return self.app.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon)
+        return default_icon()
 
     def start(self):
         self.timer.start()
@@ -664,7 +665,7 @@ class Controller(QObject):
 
     def show_message(self, text, buttons=QMessageBox.StandardButton.Ok, icon='info'):
         owner = self.owner()
-        box = QMessageBox(MESSAGE_ICONS.get(icon, QMessageBox.Icon.Information), TITLE, text, buttons, owner)
+        box = message_box(MESSAGE_ICONS.get(icon, QMessageBox.Icon.Information), TITLE, text, buttons, owner)
         if owner is None:
             box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
         self.prompting = True
@@ -677,7 +678,8 @@ class Controller(QObject):
 
     def notify(self, message, icon='info'):
         if self.tray and self.tray.supportsMessages():
-            self.tray.showMessage(TITLE, message, TRAY_ICONS.get(icon, QSystemTrayIcon.MessageIcon.Information), 4000)
+            picture = self.icon if IS_MAC else TRAY_ICONS.get(icon, QSystemTrayIcon.MessageIcon.Information)
+            self.tray.showMessage(TITLE, message, picture, 4000)
 
     def refresh_soon(self):
         QTimer.singleShot(150, safely(self.refresh))
