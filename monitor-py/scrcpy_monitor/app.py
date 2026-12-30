@@ -5,6 +5,7 @@ import os
 import re
 import signal
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -201,6 +202,7 @@ def main(argv=None):
     if args.list:
         return list_devices(adb)
 
+    from .dialogs import system_file_windows
     from .engine import Engine, Options, Tools
     from .ui import Controller
     from .updater import VersionInfo
@@ -293,12 +295,15 @@ def main(argv=None):
     devices = ', '.join(args.serials) if args.serials else 'all connected'
     log(f'Monitor started (scrcpy: {scrcpy}, adb: {adb}, devices: {devices}, recordings: {record_dir}, '
         f'device logs: {device_log_dir}, version: {version.version})')
+    file_window_check = threading.Thread(target=system_file_windows, name='file window check', daemon=True)
+    file_window_check.start()
     engine.start()
     controller.start()
     try:
         app.exec()
     finally:
         server_socket.close()
+        file_window_check.join(5)
         log('Monitor stopped.')
     # PySide6 can crash while Python tears down Qt objects at exit, so skip interpreter finalization.
     os._exit(0)

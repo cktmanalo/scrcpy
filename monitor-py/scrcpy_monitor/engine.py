@@ -1176,15 +1176,19 @@ class Engine:
                 if merge['member']:
                     self.complete_combine_member(merge['member'], merge['segments'])
 
-    def video_duration(self, path):
+    def video_duration(self, path, timeout=30):
         if not self.tools.ffprobe:
             return 0.0
         output = run_hidden([self.tools.ffprobe, '-v', 'error', '-show_entries', 'format=duration', '-of',
-                             'default=nw=1:nk=1', str(path)], 30).strip()
+                             'default=nw=1:nk=1', str(path)], timeout).strip()
         try:
             return float(output)
         except ValueError:
             return 0.0
+
+    def saved_text(self, text, path):
+        length = 0.0 if self.session_ending else self.video_duration(path, 3)
+        return f'{text}: {path}' + (f' ({logic.format_elapsed(length)})' if length > 0 else '')
 
     def video_size(self, path):
         output = run_hidden([self.tools.ffprobe, '-v', 'error', '-select_streams', 'v:0', '-show_entries',
@@ -1384,7 +1388,7 @@ class Engine:
                         Path(combine['log']).unlink()
                     except OSError:
                         pass
-                    self.notify(f'Combined recording saved: {combine["output"]}')
+                    self.notify(self.saved_text('Combined recording saved', combine['output']))
                 except OSError as error:
                     self.notify(f'Combined recording saved as {combine["temp"]} (could not rename it: {error}).',
                                 'warning')
@@ -1417,10 +1421,10 @@ class Engine:
 
     def add_recording_header(self, title, path, group=None):
         if not title:
-            self.notify(f'Screen recording saved: {path}')
+            self.notify(self.saved_text('Screen recording saved', path))
             return
         if not self.tools.ffmpeg or not self.tools.ffprobe:
-            self.notify(f'Recording saved: {path}')
+            self.notify(self.saved_text('Recording saved', path))
             return
         self.labels.append({'title': title, 'path': path, 'group': group, 'process': None,
                             'temp': re.sub(r'\.mp4$', '_labeling.mp4', path), 'header': None, 'size': -1,
@@ -1485,9 +1489,9 @@ class Engine:
                 f'recording was kept without it.')
         _remove_files([label['temp']])
         if labeled:
-            self.notify(f'Recording saved: {label["path"]}')
+            self.notify(self.saved_text('Recording saved', label['path']))
         else:
-            self.notify(f'Recording saved without the device name header: {label["path"]}')
+            self.notify(self.saved_text('Recording saved without the device name header', label['path']))
 
     def update_labels(self, timeout=0, force=False):
         deadline = time.monotonic() + timeout

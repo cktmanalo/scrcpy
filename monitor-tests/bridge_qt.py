@@ -45,23 +45,12 @@ def fetch_latest_release(repo):
     return value
 
 
-class FolderChoice:
-    def __init__(self, original):
-        self.original = original
-
-    def __getattr__(self, name):
-        return getattr(self.original, name)
-
-    def getExistingDirectory(self, *_args, **_kwargs):
-        return folder['path'] or ''
-
-
 app.find_tool = find_tool
 logic.disk_free = disk_free
 updater.fetch_latest_release = fetch_latest_release
 engine.local_networks = lambda *_: [('127.0.0.1', 30)]
 ui.open_path = screenrec.open_path = snip.open_path = lambda path: opened.append(str(path))
-ui.QFileDialog = FolderChoice(ui.QFileDialog)
+ui.choose_folder = lambda *_: folder['path'] or ''
 
 
 class Links(QObject):

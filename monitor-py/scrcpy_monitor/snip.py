@@ -8,11 +8,11 @@ from pathlib import Path
 from PySide6.QtCore import QEventLoop, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (QColor, QCursor, QFont, QFontMetrics, QGuiApplication, QIcon, QImage, QKeySequence,
                            QPainter, QPalette, QPen, QPixmap, QPolygonF, QRegion, QShortcut)
-from PySide6.QtWidgets import (QFileDialog, QLabel, QMainWindow, QMenu, QMessageBox, QScrollArea, QToolButton,
+from PySide6.QtWidgets import (QLabel, QMainWindow, QMenu, QMessageBox, QScrollArea, QToolButton,
                                QWidget)
 
 from . import logic
-from .dialogs import message_box
+from .dialogs import choose_save_file, message_box
 from .screenrec import MacHotKeys, X11HotKeys, _flags, keep_timers_running
 from .system import IS_LINUX, IS_MAC, IS_WINDOWS, get_setting, log, open_path, set_setting
 
@@ -898,8 +898,8 @@ class SnipEditor(QMainWindow):
 
     def save_as(self):
         png, jpeg = 'PNG image (*.png)', 'JPEG image (*.jpg)'
-        path, chosen = QFileDialog.getSaveFileName(self, 'Save snip as', os.path.splitext(self.file_path)[0],
-                                                   f'{png};;{jpeg}', jpeg if logic.is_jpeg(self.file_path) else png)
+        path, chosen = choose_save_file(self, 'Save snip as', os.path.splitext(self.file_path)[0], (png, jpeg),
+                                        jpeg if logic.is_jpeg(self.file_path) else png)
         if not path:
             return
         target = logic.snip_save_path(path, chosen == jpeg)
@@ -927,9 +927,7 @@ class SnipEditor(QMainWindow):
                           buttons, self)
         box.setDefaultButton(QMessageBox.StandardButton.Yes)
         answer = box.exec()
-        if answer == QMessageBox.StandardButton.Cancel:
-            return False
-        return answer == QMessageBox.StandardButton.No or self.save()
+        return answer == QMessageBox.StandardButton.No or (answer == QMessageBox.StandardButton.Yes and self.save())
 
     def closeEvent(self, event):
         if self.prompt and not self.confirm_discard():

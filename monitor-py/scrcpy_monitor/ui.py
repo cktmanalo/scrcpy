@@ -6,13 +6,13 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QBrush, QColor, QCursor, QDesktopServices, QFont, QIcon, QKeySequence, QPalette
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QFrame, QHBoxLayout,
                                QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QMenuBar,
                                QMessageBox, QPushButton, QScrollArea, QStatusBar, QSystemTrayIcon,
                                QTextBrowser, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from . import logic, screenrec, snip, updater
-from .dialogs import default_icon, message_box
+from .dialogs import WrappingRow, choose_folder, default_icon, message_box
 from .system import (IS_LINUX, IS_MAC, IS_WINDOWS, SOURCE_DIR, find_resource, get_setting, log, mac_session_ending,
                      open_path, set_setting)
 
@@ -356,8 +356,7 @@ class Panel(QWidget):
         self.list.itemDoubleClicked.connect(safely(lambda *_: self.toggle.isEnabled() and self.toggle.click()))
         layout.addWidget(self.list, 1)
 
-        devices = QHBoxLayout()
-        devices.setContentsMargins(6, 6, 6, 6)
+        devices = WrappingRow(6, 6)
         self.toggle = self._button(devices, 'Start recording', controller.panel_toggle)
         self.combine = self._button(devices, 'Record combined', controller.panel_combine)
         self.logs = self._button(devices, 'Start device logs', controller.panel_toggle_logs)
@@ -368,7 +367,6 @@ class Panel(QWidget):
         self.switch = self._button(devices, 'Switch to USB', lambda: controller.switch(self.selected_serials()))
         self._button(devices, 'Connect Wi-Fi device...', controller.show_connect_dialog)
         self.scan = self._button(devices, 'Refresh', controller.refresh_devices)
-        devices.addStretch(1)
         layout.addLayout(devices)
 
         menu_bar = QMenuBar(self)
@@ -427,10 +425,10 @@ class Panel(QWidget):
         self.status_bar.addWidget(self.status, 1)
         self.status_bar.addPermanentWidget(self.scan_label)
         layout.addWidget(self.status_bar)
-        min_width = max(560, devices.sizeHint().width())
-        self.setMinimumSize(min_width, 260)
-        if self.width() < min_width:
-            self.resize(min_width, self.height())
+        self.setMinimumSize(560, 260)
+        width = max(self.width(), devices.sizeHint().width())
+        screen = QApplication.primaryScreen()
+        self.resize(min(width, screen.availableGeometry().width()) if screen else width, self.height())
 
     def _menu_item(self, menu, text, action):
         item = QAction(text, menu)
@@ -784,9 +782,7 @@ class Controller(QObject):
         safely(self.snip.shutdown)()
         if self.tray:
             self.tray.hide()
-        for widget in QApplication.topLevelWidgets():
-            if isinstance(widget, QDialog) and widget.isVisible():
-                widget.reject()
+        self.close_dialogs()
         if self.panel:
             self.panel.hide()
         self.app.quit()
@@ -800,7 +796,13 @@ class Controller(QObject):
         if self.panel and self.panel.isVisible():
             self.panel.status.setText('Stopping: finishing recordings and closing windows...')
             self.panel.setCursor(Qt.CursorShape.WaitCursor)
+        QTimer.singleShot(0, safely(self.close_dialogs))
         QTimer.singleShot(0, safely(self.fast_tick))
+
+    def close_dialogs(self):
+        for widget in QApplication.topLevelWidgets():
+            if isinstance(widget, QDialog) and widget.isVisible():
+                widget.reject()
 
     def panel_closing(self, event):
         if self.engine.exiting or self.exit_requested:
@@ -1131,8 +1133,7 @@ class Controller(QObject):
         self.prompting = True
         try:
             start = current if Path(current).is_dir() else str(Path.home())
-            folder = QFileDialog.getExistingDirectory(self.owner(), 'Choose the folder where device logs are saved',
-                                                      start)
+            folder = choose_folder(self.owner(), 'Choose the folder where device logs are saved', start)
         finally:
             self.prompting = False
         if not folder:
@@ -1183,8 +1184,7 @@ class Controller(QObject):
         try:
             start = current if Path(current).is_dir() else str(Path.home())
             while True:
-                folder = QFileDialog.getExistingDirectory(self.owner(), 'Choose the folder where recordings are saved',
-                                                          start)
+                folder = choose_folder(self.owner(), 'Choose the folder where recordings are saved', start)
                 if not folder:
                     return None
                 folder = str(Path(folder))
@@ -1196,6 +1196,8 @@ class Controller(QObject):
                                            'this folder anyway?',
                                            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, 'warning')
                 self.prompting = True
+                if self.exit_requested:
+                    return None
                 if answer == QMessageBox.StandardButton.Yes:
                     break
                 start = folder

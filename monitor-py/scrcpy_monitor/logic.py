@@ -93,10 +93,13 @@ def display_version(tag):
     tag = tag or ''
     match = _VERSION_TAG.match(tag)
     if match:
-        base = match.group(1)
-        if base.count('.') == 1:
-            base += '.0'
-        return f'{base}.{match.group(2) or "0"}'
+        parts = match.group(1).split('.')
+        build = int(match.group(2) or 0)
+        if len(parts) == 4:
+            return '.'.join(parts[:3] + [str(int(parts[3]) + build)])
+        if len(parts) == 2:
+            parts.append('0')
+        return '.'.join(parts + [str(build)])
     return re.sub(r'^qa-', '', tag)
 
 
@@ -364,7 +367,7 @@ def format_elapsed(seconds):
 
 class RecordClock:
     MAX_LEAD = 60.0
-    CATCH_UP = 0.05
+    CATCH_UP = 0.2
 
     def __init__(self, now=time.monotonic):
         self._now = now

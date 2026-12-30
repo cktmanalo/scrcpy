@@ -1110,7 +1110,7 @@ function New-RecordClock {
 }
 
 function Get-RecordClockLead($Clock) {
-    if ($Clock.Part) { return [Math]::Max(0.0, $Clock.Lead - 0.05 * $Clock.Part.Elapsed.TotalSeconds) }
+    if ($Clock.Part) { return [Math]::Max(0.0, $Clock.Lead - 0.2 * $Clock.Part.Elapsed.TotalSeconds) }
     if ($Clock.Waiting) { return [Math]::Max($Clock.Lead, [Math]::Min(60.0, $Clock.Lead + $Clock.Waiting.Elapsed.TotalSeconds)) }
     $Clock.Lead
 }
@@ -1493,12 +1493,17 @@ function Format-Seconds([double]$Value) {
     $Value.ToString('0.###', [System.Globalization.CultureInfo]::InvariantCulture)
 }
 
-function Get-VideoDuration([string]$Path) {
+function Get-VideoDuration([string]$Path, [int]$TimeoutMs = 30000) {
     $value = 0.0
     if (-not $script:Ffprobe) { return $value }
-    $text = (Invoke-Hidden $script:Ffprobe @('-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', $Path) 30000).Trim()
+    $text = (Invoke-Hidden $script:Ffprobe @('-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', $Path) $TimeoutMs).Trim()
     if (-not [double]::TryParse($text, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$value)) { $value = 0.0 }
     $value
+}
+
+function Get-SavedText([string]$Text, [string]$Path) {
+    $length = if ($script:SessionEnding) { 0.0 } else { Get-VideoDuration $Path 3000 }
+    if ($length -gt 0) { "${Text}: $Path ($(Format-Elapsed ([TimeSpan]::FromSeconds($length))))" } else { "${Text}: $Path" }
 }
 
 function Get-VideoSize([string]$Path) {
@@ -1802,7 +1807,7 @@ function Update-Combines([int]$TimeoutMs = 0) {
             try {
                 Move-Item -LiteralPath $combine.Temp -Destination $combine.Output -ErrorAction Stop
                 Remove-Item -LiteralPath $combine.Log -Force -ErrorAction SilentlyContinue
-                Show-Notification "Combined recording saved: $($combine.Output)"
+                Show-Notification (Get-SavedText 'Combined recording saved' $combine.Output)
             } catch {
                 Show-Notification "Combined recording saved as $($combine.Temp) (could not rename it: $($_.Exception.Message))." 'Warning'
             }
@@ -1832,11 +1837,11 @@ function Stop-Combines {
 
 function Add-RecordingHeader([string]$Title, [string]$Path, $Group = $null) {
     if (-not $Title) {
-        Show-Notification "Screen recording saved: $Path"
+        Show-Notification (Get-SavedText 'Screen recording saved' $Path)
         return
     }
     if (-not $script:Ffmpeg -or -not $script:Ffprobe) {
-        Show-Notification "Recording saved: $Path"
+        Show-Notification (Get-SavedText 'Recording saved' $Path)
         return
     }
     [void]$script:Labels.Add([pscustomobject]@{ Title = $Title; Path = $Path; Group = $Group; Process = $null; Temp = ($Path -replace '\.mp4$', '_labeling.mp4'); Header = $null; Size = -1L; ProgressAt = Get-Date })
@@ -1911,9 +1916,9 @@ function Complete-Label($Label, [int]$ExitCode) {
     }
     Remove-TempFile $Label.Temp
     if ($labeled) {
-        Show-Notification "Recording saved: $($Label.Path)"
+        Show-Notification (Get-SavedText 'Recording saved' $Label.Path)
     } else {
-        Show-Notification "Recording saved without the device name header: $($Label.Path)"
+        Show-Notification (Get-SavedText 'Recording saved without the device name header' $Label.Path)
     }
 }
 
@@ -6056,6 +6061,7 @@ function Select-RecordFolder {
             $free = Get-DiskFreeBytes $dialog.SelectedPath
             if ((Get-DiskLevel $free) -notin @('low', 'critical')) { break }
             $answer = Show-Message "Only $(Format-ScreenBytes $free) is free on the drive of:`n$($dialog.SelectedPath)`n`nRecording needs at least 500 MB and stops automatically below that. Use this folder anyway?" 'YesNo' 'Warning'
+            if ($script:Exiting -or $script:ExitRequested) { return $false }
             if ($answer -eq 'Yes') { break }
         }
         $script:RecordDir = $dialog.SelectedPath
@@ -6259,10 +6265,11 @@ function Test-ReleaseInRepo($Release) {
 
 function Get-DisplayVersion([string]$Tag) {
     if ($Tag -match '^(?:qa-)?v?(\d+(?:\.\d+)+)(?:-(\d+)-g[0-9a-f]+)?(?:-dirty)?$') {
-        $base = $Matches[1]
-        $build = if ($Matches[2]) { $Matches[2] } else { '0' }
-        if ($base.Split('.').Count -eq 2) { $base += '.0' }
-        return "$base.$build"
+        $parts = $Matches[1].Split('.')
+        $build = [long]$Matches[2]
+        if ($parts.Count -eq 4) { return ($parts[0..2] + ([long]$parts[3] + $build)) -join '.' }
+        if ($parts.Count -eq 2) { $parts += '0' }
+        return ($parts + $build) -join '.'
     }
     $Tag -replace '^qa-', ''
 }
@@ -8073,7 +8080,7 @@ namespace ScrcpyMonitor {
     $deviceButtons = New-Object System.Windows.Forms.FlowLayoutPanel
     $deviceButtons.Dock = [System.Windows.Forms.DockStyle]::Bottom
     $deviceButtons.AutoSize = $true
-    $deviceButtons.WrapContents = $false
+    $deviceButtons.WrapContents = $true
     $deviceButtons.Padding = New-Object System.Windows.Forms.Padding(4)
     $form.Controls.Add($deviceButtons)
 
@@ -8152,9 +8159,8 @@ namespace ScrcpyMonitor {
         [void]$helpMenu.DropDownItems.Add((New-Object System.Windows.Forms.ToolStripSeparator))
     }
     [void](New-PanelMenuItem $helpMenu 'About' { Show-About })
-    $minWidth = [Math]::Max(560, $deviceButtons.PreferredSize.Width + $form.Width - $form.ClientSize.Width)
-    $form.MinimumSize = New-Object System.Drawing.Size($minWidth, 260)
-    if ($form.Width -lt $minWidth) { $form.Width = $minWidth }
+    $width = $deviceButtons.GetPreferredSize([System.Drawing.Size]::Empty).Width + $form.Width - $form.ClientSize.Width
+    $form.Width = [Math]::Min([Math]::Max($form.Width, $width), [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea.Width)
 
     $form.add_FormClosing({
         param($sender, $e)

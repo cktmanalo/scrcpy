@@ -223,8 +223,13 @@ def shown_version(tag):
     match = re.fullmatch(r'(?:qa-)?v?(\d+(?:\.\d+)+)(?:-(\d+)-g[0-9a-f]+)?', tag)
     if not match:
         return tag.removeprefix('qa-')
-    base = match.group(1) + ('.0' if match.group(1).count('.') == 1 else '')
-    return f'{base}.{match.group(2) or 0}'
+    parts = [int(part) for part in match.group(1).split('.')]
+    build = int(match.group(2) or 0)
+    if len(parts) == 4:
+        parts[3] += build
+    else:
+        parts += [0] * (3 - len(parts)) + [build]
+    return '.'.join(map(str, parts))
 
 
 @scenario('sanity', 'SAN-01', 'SAN-02', 'SAN-03', 'SAN-04', 'SAN-07', 'SAN-08')
@@ -864,6 +869,16 @@ def stop_then_exit(t):
         check_folder(lab, 2)
         c.expect(check_header(file_of(lab, 'P630')) > 13, 'the P630 video is too short')
         c.expect(check_header(file_of(lab, 'T650p'), 360, 640) > 13, 'the T650p video is too short')
+        c.step('Exit while a message is open')
+        m.start()
+        m.mirrored(P630, T650)
+        m.click('connect')
+        m.dialog(contains='Connect Wi-Fi device')
+        m.answer('Connect', address='10.77.0.99:5555')
+        m.dialog(30, 'Could not connect to')
+        m.menu('Exit')
+        m.wait_exit(45)
+        c.expect(not lab.windows(), 'mirroring windows are left')
 
 
 @scenario('regression', 'REG-33', 'REG-42')
