@@ -37,6 +37,7 @@ class Session:
         self.connection = connection_type(serial)
         self.last_state = None
         self.booted_at = None
+        self.next_ready_check = 0
         self.next_connect = now
         self.connector = None
         self.connector_started = 0.0
@@ -50,6 +51,7 @@ class Session:
         self.restarting_at = None
         self.powering_off = False
         self.pending_action = None
+        self.action = None
         self.moved_to = None
         self.move_address = None
         self.move_deadline = now
@@ -73,6 +75,7 @@ class Session:
         self.recorder_failures = 0
         self.next_record_attempt = now
         self.software_encoder = software_encoder
+        self.encoder_search = None
         self.control_path = control_path
         self.stopping = False
         self.record_pending = record_pending
@@ -80,6 +83,15 @@ class Session:
         self.part_starts = {}
         self.part_start_pending = False
         self.log_capture = None
+        self.log_start = None
+
+    @property
+    def acting(self):
+        return bool(self.pending_action or self.action and not self.action.done)
+
+    @property
+    def log_starting(self):
+        return bool(self.log_start and not self.log_start.done)
 
 
 class SessionView:
@@ -151,6 +163,47 @@ class Tools:
         self.ffmpeg = ffmpeg
         self.ffprobe = ffprobe
         self.env = env
+
+
+class Steps:
+    def __init__(self, engine, commands):
+        self.engine = engine
+        self.commands = commands
+        self.started = False
+        self.job = None
+        self.done = False
+
+    def _next(self, output):
+        self.job = None
+        self.started = True
+        try:
+            return self.commands.send(output)
+        except StopIteration:
+            self.done = True
+        except Exception:
+            self.done = True
+            raise
+
+    def advance(self, output=None):
+        if self.done:
+            return
+        command = self._next(output)
+        if command is None:
+            return
+        if self.engine.adb_failed_since:
+            self.engine.post(lambda: self.advance(''))
+        else:
+            self.job = self.engine.start_job([self.engine.tools.adb] + command, 5, self.advance)
+
+    def finish(self):
+        output = self.job.wait(5) if self.job else '' if self.started else None
+        while not self.done:
+            command = self._next(output)
+            if command is not None:
+                output = self.engine.adb(command, 5)
+
+    def cancel(self):
+        self.done = True
 
 
 class Probe:
@@ -302,6 +355,13 @@ class Engine:
         self.combine_handovers = []
         self.combine_encoder = None
         self.stops = []
+        self.jobs = []
+        self.prop_reads = {}
+        self.listing = False
+        self.list_stale = False
+        self.disconnecting = set()
+        self.switching = None
+        self.priority_pending = False
         self.connects = []
         self.discovery = None
         self.next_discovery = datetime.now()
@@ -360,7 +420,9 @@ class Engine:
             self._fast_queued = True
         self.queue.put('fast')
 
-    request_tick = post_tick
+    def request_tick(self):
+        self.list_stale = True
+        self.post_tick()
 
     def _run(self):
         try:
@@ -449,12 +511,66 @@ class Engine:
         if threading.current_thread() is self.thread:
             self.update_part_starts()
 
-    def list_devices(self):
-        output = run_hidden([self.tools.adb, 'devices'], 10, include_stderr=True, on_wait=self.while_waiting)
-        return logic.parse_adb_devices(output), logic.adb_devices_error(output)
+    def start_job(self, args, timeout, done, env=None, include_stderr=False):
+        try:
+            job = BackgroundCommand(args, env, include_stderr)
+        except OSError as error:
+            log(f'{" ".join(args)} failed: {error}')
+            self.post(lambda: done(''))
+            return None
+        self.jobs.append(job)
 
-    def get_devices(self):
-        return self.list_devices()[0]
+        def finish(output):
+            self.jobs.remove(job)
+            done(output)
+
+        def wait():
+            output = job.wait(timeout)
+            self.post(lambda: finish(output))
+
+        threading.Thread(target=wait, name='adb', daemon=True).start()
+        return job
+
+    def stop_jobs(self):
+        for job in self.jobs:
+            job.kill()
+        self.jobs = []
+
+    def read_props(self, serial, names):
+        if self.adb_failed_since:
+            return None
+        now = time.monotonic()
+        for name in names:
+            read = self.prop_reads.get((serial, name))
+            if read and now - read['at'] < 10 + 2 * self.options.poll_seconds:
+                continue
+            read = self.prop_reads[serial, name] = {'at': now, 'value': None}
+            self.start_job([self.tools.adb, '-s', serial, 'shell', 'getprop', name], 5,
+                           lambda output, read=read: self.complete_prop(read, output))
+        values = [self.prop_reads[serial, name]['value'] for name in names]
+        if None in values:
+            return None
+        for name in names:
+            del self.prop_reads[serial, name]
+        return values
+
+    def complete_prop(self, read, output):
+        read['value'] = output
+        self.post_tick()
+
+    def disconnect(self, address, done=None):
+        if self.exiting:
+            self.adb(['disconnect', address], 5)
+            return
+        self.disconnecting.add(address)
+
+        def finish(output):
+            self.disconnecting.discard(address)
+            self.list_stale = True
+            if done:
+                done()
+
+        self.start_job([self.tools.adb, 'disconnect', address], 5, finish)
 
     def hold_dropped(self, session, now):
         if (session.last_state != 'device' or session.disconnected or session.user_closed or session.powering_off
@@ -466,9 +582,9 @@ class Engine:
             return False
         return not session.drop_since or _seconds(now - session.drop_since) < 30
 
-    def get_monitored_devices(self):
+    def get_monitored_devices(self, output):
         now = datetime.now()
-        devices, error = self.list_devices()
+        devices, error = logic.parse_adb_devices(output), logic.adb_devices_error(output)
         if error:
             if not self.adb_failed_since:
                 self.adb_failed_since = now
@@ -499,9 +615,6 @@ class Engine:
             devices[session.serial] = 'device'
         self.last_devices = devices
         return devices
-
-    def get_prop(self, serial, name):
-        return self.adb(['-s', serial, 'shell', 'getprop', name], 5).strip()
 
     def record_codec(self):
         codec = 'h264'
@@ -541,19 +654,40 @@ class Engine:
         except OSError:
             pass
 
-    def get_software_encoder(self, serial):
+    def find_software_encoder(self, session):
+        search = session.encoder_search = object()
+        serial = session.serial
         codec = self.record_codec()
-        output = run_hidden([self.tools.scrcpy, '-s', serial, '--list-encoders'], 30, self.tools.env, True)
-        encoder = logic.parse_software_encoder(output, codec)
+
+        def listed(output):
+            encoder = logic.parse_software_encoder(output, codec)
+            if encoder:
+                self.complete_encoder_search(session, search, encoder)
+                return
+            tail = ' | '.join([line for line in output.splitlines() if line][-5:])
+            log(f'[{serial}] Could not list encoders: {tail}')
+            self.start_job([self.tools.adb, '-s', serial, 'shell', 'getprop', 'ro.build.version.sdk'], 5, answered)
+
+        def answered(sdk):
+            encoder = logic.known_software_encoder(codec, int(sdk) if sdk.isdecimal() else 0)
+            self.complete_encoder_search(session, search, encoder)
+
+        self.start_job([self.tools.scrcpy, '-s', serial, '--list-encoders'], 30, listed, self.tools.env, True)
+
+    def complete_encoder_search(self, session, search, encoder):
+        if session.encoder_search is not search:
+            return
+        session.encoder_search = None
         if encoder:
-            return encoder
-        tail = ' | '.join([line for line in output.splitlines() if line][-5:])
-        log(f'[{serial}] Could not list encoders: {tail}')
-        try:
-            sdk = int(self.get_prop(serial, 'ro.build.version.sdk'))
-        except ValueError:
-            sdk = 0
-        return logic.known_software_encoder(codec, sdk)
+            session.software_encoder = encoder
+            self.set_cached_encoder(session.serial, encoder, session.name)
+            session.next_record_attempt = datetime.now()
+            log(f'[{session.serial}] Hardware encoder busy; recording with software encoder {encoder}.')
+        else:
+            session.recorder_failures += 1
+            session.next_record_attempt = datetime.now() + timedelta(seconds=min(5 * session.recorder_failures, 30))
+            log(f'[{session.serial}] Hardware encoder busy and no software encoder found yet; retrying.')
+        self.post_tick()
 
     def test_video_file(self, path):
         try:
@@ -587,10 +721,13 @@ class Engine:
         if state == session.last_state:
             return
         log(f'[{session.serial}] adb state: {state}')
+        for key in [k for k in self.prop_reads if k[0] == session.serial]:
+            del self.prop_reads[key]
         if state == 'device':
             self.wifi_serials.pop(session.serial, None)
             session.restarting_at = None
             session.powering_off = False
+        session.next_ready_check = 0
         session.last_state = state
 
     def set_record_state(self, session):
@@ -620,14 +757,18 @@ class Engine:
             self.set_record_state(session)
 
     def test_device_ready(self, session, devices):
-        if devices.get(session.serial) != 'device':
+        if devices.get(session.serial) != 'device' or time.monotonic() < session.next_ready_check:
             return False
-        if self.get_prop(session.serial, 'sys.boot_completed') != '1':
+        values = self.read_props(session.serial, ['sys.boot_completed'] + ([] if session.name else ['ro.product.model']))
+        if not values:
+            return False
+        if values[0] != '1':
+            session.next_ready_check = time.monotonic() + 0.8 * self.options.poll_seconds
             return False
         if not session.booted_at:
             session.booted_at = datetime.now()
         if not session.name:
-            model = self.get_prop(session.serial, 'ro.product.model')
+            model = values[1]
             session.name = model or session.serial
             session.title = f'{model} ({session.serial})' if model else session.serial
         return True
@@ -694,7 +835,8 @@ class Engine:
                 if now >= session.next_wake:
                     session.next_wake = now + timedelta(seconds=10)
                     log(f'[{session.serial}] No video yet; waking the device screen.')
-                    self.adb(['-s', session.serial, 'shell', 'case $(dumpsys power) in *mWakefulness=Asleep*|*mWakefulness=Dozing*) input keyevent KEYCODE_POWER;; esac'], 3)
+                    self.start_job([self.tools.adb, '-s', session.serial, 'shell', 'case $(dumpsys power) in *mWakefulness=Asleep*|*mWakefulness=Dozing*) input keyevent KEYCODE_POWER;; esac'],
+                                   3, lambda output: None)
                 return
             exit_code = session.display.returncode
             ran = _seconds(now - session.display_started_at)
@@ -932,16 +1074,7 @@ class Engine:
                 log(f'[{session.serial}] Recorder did not start recording within 20s; retrying.')
             elif encoder_failed:
                 self.remove_recorder_part(session)
-                encoder = self.get_software_encoder(session.serial)
-                if encoder:
-                    session.software_encoder = encoder
-                    self.set_cached_encoder(session.serial, encoder, session.name)
-                    session.next_record_attempt = now
-                    log(f'[{session.serial}] Hardware encoder busy; recording with software encoder {encoder}.')
-                else:
-                    session.recorder_failures += 1
-                    session.next_record_attempt = now + timedelta(seconds=min(5 * session.recorder_failures, 30))
-                    log(f'[{session.serial}] Hardware encoder busy and no software encoder found yet; retrying.')
+                self.find_software_encoder(session)
             elif exit_code == 1:
                 if ran >= 30:
                     session.recorder_failures = 0
@@ -959,7 +1092,7 @@ class Engine:
                 session.next_record_attempt = now
                 log(f'[{session.serial}] Recorder exited with code {exit_code}; recording resumes in a new part when '
                     f'the device is ready.')
-        if not session.recording or session.stopping or now < session.next_record_attempt:
+        if not session.recording or session.stopping or session.encoder_search or now < session.next_record_attempt:
             return
         if not session.display or _seconds(now - session.display_started_at) < 5:
             return
@@ -1564,26 +1697,36 @@ class Engine:
 
     def update_connects(self, devices):
         for job in list(self.connects):
-            output = job.complete()
-            if output is None:
-                continue
-            self.connects.remove(job)
-            log(f'adb connect {job.address}: {output}')
+            if job.value is None:
+                job.value = job.complete()
+                if job.value is None:
+                    continue
+                log(f'adb connect {job.address}: {job.value}')
+            output = job.value
             connected = logic.is_connected_output(output)
-            failures = 0 if connected else self.connect_attempts.get(job.address, (0, 0))[1] + 1
-            self.connect_attempts[job.address] = (time.monotonic(), failures)
+            usb = []
+            hardware = None
             if connected and not job.manual and not output.startswith('already'):
                 usb = [s for s, state in devices.items() if state == 'device' and connection_type(s) == 'USB'
                        and s not in self.moved_usb
                        and not (s in self.sessions and self.sessions[s].user_closed)
                        and s not in self.closed_serials]
-                if usb and self.get_prop(job.address, 'ro.serialno') in usb:
-                    log(f'{job.address} is a device already connected over USB; disconnecting the Wi-Fi connection.')
-                    self.adb(['disconnect', job.address], 5)
-                    devices.pop(job.address, None)
-                    self.remove_known_wifi(job.address)
-                    self.discovery_retry[job.address] = datetime.now() + timedelta(minutes=10)
-                    continue
+                if usb and not self.adb_failed_since:
+                    values = self.read_props(job.address, ['ro.serialno'])
+                    if values is None:
+                        devices.pop(job.address, None)
+                        continue
+                    hardware = values[0]
+            self.connects.remove(job)
+            failures = 0 if connected else self.connect_attempts.get(job.address, (0, 0))[1] + 1
+            self.connect_attempts[job.address] = (time.monotonic(), failures)
+            if hardware in usb:
+                log(f'{job.address} is a device already connected over USB; disconnecting the Wi-Fi connection.')
+                self.disconnect(job.address)
+                devices.pop(job.address, None)
+                self.remove_known_wifi(job.address)
+                self.discovery_retry[job.address] = datetime.now() + timedelta(minutes=10)
+                continue
             if not job.manual:
                 continue
             moving = next((s for s in self.sessions.values() if s.moved_to == 'Wi-Fi'
@@ -1679,11 +1822,11 @@ class Engine:
         self.connect_attempts[address] = (time.monotonic(), failures)
         if state:
             log(f'Wi-Fi device {address} is offline ({source}); reconnecting.')
-            self.adb(['disconnect', address], 5)
+            self.disconnect(address, lambda: self.start_connect(address, False))
             devices.pop(address, None)
         else:
             log(f'Found Wi-Fi device {address} ({source}); connecting.')
-        self.start_connect(address, False)
+            self.start_connect(address, False)
 
     def scan_ports(self):
         return logic.scan_ports(self.saved_scan_ports, self.known_wifi)
@@ -1781,8 +1924,26 @@ class Engine:
         self.update_combines()
         self.update_labels()
         self.update_combine_handovers()
+        if not self.listing:
+            self.start_listing()
+
+    def start_listing(self):
+        self.listing = True
+        self.list_stale = False
+        self.start_job([self.tools.adb, 'devices'], 10, self.complete_listing, include_stderr=True)
+
+    def complete_listing(self, output):
+        if self.list_stale and not logic.adb_devices_error(output):
+            self.start_listing()
+            return
+        self.listing = False
+        self.update_devices(output)
+
+    def update_devices(self, output):
         now = datetime.now()
-        devices = self.get_monitored_devices()
+        devices = self.get_monitored_devices(output)
+        for address in self.disconnecting:
+            devices.pop(address, None)
         self.removed_serials.clear()
         self.update_connects(devices)
         self.update_known_wifi(devices)
@@ -1818,7 +1979,7 @@ class Engine:
             if serial in self.removed_serials or serial in self.closed_serials:
                 continue
             session = self.sessions.get(serial) or self.new_session(serial)
-            if session.pending_action and not session.stopping:
+            if session.pending_action and not session.stopping and not self.adb_failed_since:
                 self.invoke_pending_action(session)
             if session.user_closed:
                 continue
@@ -1865,21 +2026,23 @@ class Engine:
             if ((state != 'device' or session.drop_since) and not session.connector and re.match(r'^[^\s:]+:\d+$', serial)
                     and now >= session.next_connect):
                 if state == 'offline':
-                    self.adb(['disconnect', serial], 5)
-                try:
-                    session.connector = subprocess.Popen(
-                        [self.tools.adb, 'connect', serial], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL, **hidden_kwargs())
-                    session.connector_started = time.monotonic()
-                except OSError as error:
-                    log(f'adb connect {serial} failed: {error}')
+                    session.next_connect = now + timedelta(seconds=10)
+                    self.disconnect(serial, lambda s=session: self.start_connector(s))
+                else:
+                    self.start_connector(session)
             if serial in self.standby:
                 if not session.name and state == 'device':
                     self.test_device_ready(session, devices)
+                active = self.sessions.get(self.standby[serial])
+                if session.record_pending and active and active.recording:
+                    session.record_pending = False
+                    log(f'[{serial}] Recording continues over {connection_type(active.serial)}.')
                 if session.display:
                     log(f'[{serial}] Standby: the device is mirrored over '
                         f'{connection_type(self.standby[serial])}.')
                 self.stop_display(session)
+                continue
+            if self.priority_pending and not session.display and not session.recording:
                 continue
             if session.record_pending and state == 'device':
                 session.record_pending = False
@@ -1914,6 +2077,22 @@ class Engine:
             log('All scrcpy windows were closed.')
             self.stop_monitor()
 
+    def start_connector(self, session):
+        if self.sessions.get(session.serial) is not session or session.disconnected or session.connector:
+            return
+        try:
+            session.connector = subprocess.Popen(
+                [self.tools.adb, 'connect', session.serial], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, **hidden_kwargs())
+            session.connector_started = time.monotonic()
+        except OSError as error:
+            log(f'adb connect {session.serial} failed: {error}')
+
+    def cancel_action(self, session):
+        session.pending_action = None
+        if session.action:
+            session.action.cancel()
+
     def open_window(self, serials):
         for serial in serials:
             session = self.sessions.get(serial)
@@ -1924,7 +2103,7 @@ class Engine:
             session.next_display_attempt = datetime.now()
             if session.disconnected:
                 session.disconnected = False
-                session.pending_action = None
+                self.cancel_action(session)
                 session.moved_to = None
                 session.gone_since = None
                 session.missing_since = None
@@ -1953,7 +2132,9 @@ class Engine:
     def close_session(self, session, action):
         session.disconnected = True
         session.user_closed = True
+        self.cancel_action(session)
         session.pending_action = action
+        session.encoder_search = None
         self.stop_recording(session)
         if not session.moved_to:
             self.stop_device_log([session])
@@ -1965,15 +2146,23 @@ class Engine:
         self.stop_display(session)
 
     def update_usb_priority(self, devices):
+        previous = self.standby
         self.standby = {}
+        self.priority_pending = False
         if self.serial_filter:
             return
         known = list(dict.fromkeys(list(devices) + list(self.sessions)))
         if not any(connection_type(s) == 'USB' for s in known):
             return
+        kept = {}
         for address in [s for s in known if connection_type(s) == 'Wi-Fi']:
             if address not in self.wifi_serials and devices.get(address) == 'device':
-                self.wifi_serials[address] = self.get_prop(address, 'ro.serialno')
+                values = self.read_props(address, ['ro.serialno'])
+                if values is None:
+                    self.priority_pending = True
+                    kept.update({s: target for s, target in previous.items() if address in (s, target)})
+                    continue
+                self.wifi_serials[address] = values[0]
         hidden = set()
         for address in [s for s in known if connection_type(s) == 'Wi-Fi']:
             usb_serial = self.wifi_serials.get(address)
@@ -1997,21 +2186,32 @@ class Engine:
             self.stop_recording(wifi)
             if usb_serial in self.sessions:
                 self.sessions[usb_serial].record_pending = True
-        self.standby = standby
+        self.standby = {**kept, **standby}
 
     def invoke_pending_action(self, session):
         action = session.pending_action
         session.pending_action = None
+        session.action = Steps(self, self.action_commands(session, action))
+        if not self.exiting:
+            session.action.advance()
+
+    def finish_action(self, session):
+        if session.pending_action:
+            self.invoke_pending_action(session)
+        session.action.finish()
+
+    def action_commands(self, session, action):
         serial = session.serial
         if action == 'disconnect':
-            log(f'[{serial}] adb disconnect: {self.adb(["disconnect", serial], 5).strip()}')
+            output = yield ['disconnect', serial]
+            log(f'[{serial}] adb disconnect: {output}')
         elif action == 'usb':
-            output = self.adb(['-s', serial, 'usb'], 5).strip()
+            output = yield ['-s', serial, 'usb']
             log(f'[{serial}] adb usb: {output}')
             if 'restarting in USB mode' not in output:
                 self.undo_move(session, f'adb usb failed ({output})')
                 return
-            self.adb(['disconnect', serial], 5)
+            yield ['disconnect', serial]
             self.remove_known_wifi(serial)
             self.closed_serials.pop(session.move_address, None)
             usb_session = self.sessions.get(session.move_address)
@@ -2019,7 +2219,7 @@ class Engine:
                 self.open_window([usb_session.serial])
             session.move_deadline = datetime.now() + timedelta(seconds=30)
         elif action == 'tcpip':
-            output = self.adb(['-s', serial, 'tcpip', '5555'], 5).strip()
+            output = yield ['-s', serial, 'tcpip', '5555']
             log(f'[{serial}] adb tcpip 5555: {output}')
             if 'restarting in TCP mode' not in output:
                 self.undo_move(session, f'adb tcpip failed ({output})')
@@ -2133,7 +2333,7 @@ class Engine:
         return _seconds(now - session.gone_since) >= 30
 
     def update_moves(self, devices):
-        for session in [s for s in list(self.sessions.values()) if s.moved_to and not s.pending_action]:
+        for session in [s for s in list(self.sessions.values()) if s.moved_to and not s.acting]:
             target = session.move_address
             if devices.get(target) == 'device':
                 log(f'[{session.serial}] Switched to {session.moved_to} ({target}).')
@@ -2154,7 +2354,7 @@ class Engine:
             wifi = self.sessions.get(target)
             if wifi:
                 self.remove_session(wifi)
-            self.adb(['disconnect', target], 5)
+            self.disconnect(target)
         self.open_window([session.serial])
         self.notify(f'Could not switch {session.title} to {to}: {reason}. Restored the {session.connection} '
                     f'connection.', 'warning')
@@ -2165,9 +2365,6 @@ class Engine:
             self.moved_usb.pop(serial, None)
         return away
 
-    def get_wifi_address(self, serial):
-        return logic.parse_wifi_address(self.adb(['-s', serial, 'shell', 'ip', '-f', 'inet', 'addr', 'show'], 5))
-
     def confirm_stop_recording(self, sessions, action_text, action):
         if not any(s.recording for s in sessions):
             action()
@@ -2176,6 +2373,12 @@ class Engine:
         self.confirm(f'{action_text} {titles}?\n\nThe recording in progress is stopped and saved.', action)
 
     def switch_connection(self, serials):
+        if self.switching and not self.switching.done:
+            return
+        self.switching = Steps(self, self.switch_commands(serials))
+        self.switching.advance()
+
+    def switch_commands(self, serials):
         sessions = [self.sessions[s] for s in serials if s in self.sessions]
         sessions = [s for s in sessions if not s.disconnected and s.last_state == 'device'
                     and s.connection in ('Wi-Fi', 'USB')]
@@ -2185,10 +2388,10 @@ class Engine:
         target = 'USB' if kinds[0] == 'Wi-Fi' else 'Wi-Fi'
         usb_serials = {}
         addresses = {}
-        devices = self.get_devices()
+        devices = logic.parse_adb_devices((yield ['devices']))
         for session in list(sessions):
             if target == 'USB':
-                usb_serial = self.get_prop(session.serial, 'ro.serialno')
+                usb_serial = yield ['-s', session.serial, 'shell', 'getprop', 'ro.serialno']
                 if usb_serial and devices.get(usb_serial) == 'device':
                     usb_serials[session.serial] = usb_serial
                     continue
@@ -2196,13 +2399,14 @@ class Engine:
                              f'debugging) first, then try again.')
                 sessions.remove(session)
                 continue
-            ip = self.get_wifi_address(session.serial)
+            ip = logic.parse_wifi_address((yield ['-s', session.serial, 'shell', 'ip', '-f', 'inet', 'addr', 'show']))
             if ip:
                 addresses[session.serial] = f'{ip}:5555'
                 continue
             self.message(f'{session.title} is not connected to a Wi-Fi network. Connect it to the same network as '
                          f'this computer and try again.')
             sessions.remove(session)
+        sessions = [s for s in sessions if self.sessions.get(s.serial) is s and not s.disconnected]
         if not sessions:
             return
         self.confirm_stop_recording(sessions, f'Switch to {target}',
@@ -2349,27 +2553,34 @@ class Engine:
             if session and session.log_capture:
                 session.log_capture.note_versions(versions, False)
 
-    def device_log_name(self, session):
+    def start_device_log(self, session):
+        if (session.log_capture or session.log_starting or session.user_closed
+                or session.serial in self.standby):
+            return
+        session.log_start = Steps(self, self.log_commands(session))
+        session.log_start.advance()
+
+    def log_commands(self, session):
         name = session.name
         if not name and session.last_state == 'device':
-            name = self.get_prop(session.serial, 'ro.product.model')
-        return safe_name(name or '') or session.safe_serial
-
-    def device_hardware_serial(self, session):
+            name = yield ['-s', session.serial, 'shell', 'getprop', 'ro.product.model']
         hardware = session.serial
         if connection_type(session.serial) == 'Wi-Fi':
             hardware = self.wifi_serials.get(session.serial)
             if not hardware and session.last_state == 'device':
-                hardware = self.get_prop(session.serial, 'ro.serialno')
+                hardware = yield ['-s', session.serial, 'shell', 'getprop', 'ro.serialno']
                 if hardware:
                     self.wifi_serials[session.serial] = hardware
-        return safe_name(hardware or '') or session.safe_serial
-
-    def start_device_log(self, session):
         if session.log_capture or session.user_closed or session.serial in self.standby:
             return
-        device_name = self.device_log_name(session)
-        hardware = self.device_hardware_serial(session)
+        self.create_device_log(session, safe_name(name or '') or session.safe_serial,
+                               safe_name(hardware or '') or session.safe_serial)
+
+    def cancel_log_start(self, session):
+        if session.log_start:
+            session.log_start.cancel()
+
+    def create_device_log(self, session, device_name, hardware):
         folder = Path(self.device_log_dir) / device_name
         path = logic.device_log_path(str(folder), device_name, hardware, datetime.now(), os.path.exists)
         try:
@@ -2404,8 +2615,9 @@ class Engine:
 
     def stop_device_log(self, sessions, quiet=False):
         captures = []
-        for session in sessions:
-            if session and session.log_capture:
+        for session in [s for s in sessions if s]:
+            self.cancel_log_start(session)
+            if session.log_capture:
                 captures.append(session.log_capture)
                 session.log_capture = None
         self.complete_device_logs(captures, quiet)
@@ -2413,6 +2625,7 @@ class Engine:
     def stop_all_device_logs(self):
         captures = []
         for session in self.sessions.values():
+            self.cancel_log_start(session)
             if session.log_capture:
                 captures.append(session.log_capture)
                 session.log_capture = None
@@ -2479,7 +2692,7 @@ class Engine:
     def toggle_device_log(self, serials):
         selected = [self.sessions[s] for s in serials if s in self.sessions]
         selected = [s for s in selected if not s.user_closed and s.serial not in self.standby]
-        to_start = [s for s in selected if not s.log_capture]
+        to_start = [s for s in selected if not s.log_capture and not s.log_starting]
         if to_start:
             for session in to_start:
                 self.start_device_log(session)
@@ -2492,8 +2705,9 @@ class Engine:
 
     def stop_all_logs(self, serials=()):
         captures = [self.log_handovers.pop(key)[0] for key in list(self.log_handovers) if not serials or key in serials]
-        for session in list(self.sessions.values()):
-            if session.log_capture and (not serials or session.serial in serials):
+        for session in [s for s in self.sessions.values() if not serials or s.serial in serials]:
+            self.cancel_log_start(session)
+            if session.log_capture:
                 captures.append(session.log_capture)
                 session.log_capture = None
         self.complete_device_logs(captures)
@@ -2520,7 +2734,8 @@ class Engine:
         steps.append(self.stop_all_device_logs)
         steps.append(lambda: self.update_stops(20 if self.session_ending else 45))
         steps.append(lambda: self.update_combine_handovers(True))
-        steps += [lambda s=s: self.invoke_pending_action(s) for s in list(self.sessions.values()) if s.pending_action]
+        steps += [lambda s=s: self.finish_action(s) for s in list(self.sessions.values()) if s.acting]
+        steps.append(self.stop_jobs)
         steps += [lambda s=s: self._close_processes(s) for s in list(self.sessions.values())]
         steps.append(lambda: self.update_merges(30 if self.session_ending else 600))
         steps.append(lambda: self.session_ending or self.update_combines(120))

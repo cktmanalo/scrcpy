@@ -494,11 +494,14 @@ class ScrcpyProcess:
 
 
 class BackgroundCommand:
-    def __init__(self, args, env=None):
+    def __init__(self, args, env=None, include_stderr=True):
         self.started = time.monotonic()
         self.output = []
+        self.value = None
+        self.expired = False
         self.process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                        stderr=subprocess.STDOUT, env=env, **hidden_kwargs())
+                                        stderr=subprocess.STDOUT if include_stderr else subprocess.DEVNULL, env=env,
+                                        **hidden_kwargs())
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
 
@@ -519,6 +522,15 @@ class BackgroundCommand:
                 pass
         self.reader.join(1)
         return b''.join(self.output).decode('utf-8', 'replace').strip()
+
+    def wait(self, timeout):
+        try:
+            self.process.wait(max(0.0, self.started + timeout - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            self.expired = True
+            kill_process(self.process)
+        self.reader.join(1)
+        return '' if self.expired else b''.join(self.output).decode('utf-8', 'replace').strip()
 
     def kill(self):
         if self.process.poll() is None:

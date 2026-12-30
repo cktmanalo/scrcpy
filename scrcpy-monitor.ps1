@@ -146,6 +146,9 @@ $script:AdbFailedSince = $null
 $script:DeviceJob = $null
 $script:DeviceList = ''
 $script:PropJobs = @{}
+$script:AdbSteps = New-Object System.Collections.ArrayList
+$script:Disconnecting = @{}
+$script:Switching = $false
 $script:PriorityPending = $false
 
 if ($SendCtrlC) {
@@ -837,6 +840,7 @@ function New-Session([string]$DeviceSerial, [string]$State) {
         Connection         = Get-ConnectionType $DeviceSerial
         LastState          = $null
         BootedAt           = $null
+        NextReadyCheck     = Get-Date
         NextConnect        = Get-Date
         Connector          = $null
         ConnectorStartedAt = $null
@@ -851,6 +855,7 @@ function New-Session([string]$DeviceSerial, [string]$State) {
         RestartingAt       = $null
         PoweringOff        = $false
         PendingAction      = $null
+        Action             = $null
         MovedTo            = $null
         MoveAddress        = $null
         MoveDeadline       = Get-Date
@@ -882,6 +887,7 @@ function New-Session([string]$DeviceSerial, [string]$State) {
         PartStarts         = @{}
         PartStartPending   = $false
         LogCapture         = $null
+        LogStart           = $null
     }
     $script:Sessions[$DeviceSerial] = $session
     Set-RecordState $session
@@ -897,6 +903,7 @@ function Set-DeviceState($Session, [string]$State) {
         $Session.RestartingAt = $null
         $Session.PoweringOff = $false
     }
+    $Session.NextReadyCheck = Get-Date
     $Session.LastState = $State
 }
 
@@ -929,11 +936,16 @@ function Invoke-ControlRequests {
 
 function Test-DeviceReady($Session, $Devices) {
     if (-not $Devices.ContainsKey($Session.Serial) -or $Devices[$Session.Serial] -ne 'device') { return $false }
+    if ((Get-Date) -lt $Session.NextReadyCheck) { return $false }
     $names = @('sys.boot_completed')
     if (-not $Session.Name) { $names += 'ro.product.model' }
     if ((Get-ConnectionType $Session.Serial) -eq 'Wi-Fi' -and -not $script:WifiSerials[$Session.Serial]) { $names += 'ro.serialno' }
     $props = Read-DeviceProps $Session.Serial $names
-    if ($null -eq $props -or $props['sys.boot_completed'] -ne '1') { return $false }
+    if ($null -eq $props) { return $false }
+    if ($props['sys.boot_completed'] -ne '1') {
+        $Session.NextReadyCheck = (Get-Date).AddSeconds(0.8 * $PollSeconds)
+        return $false
+    }
     if ($props['ro.serialno']) { $script:WifiSerials[$Session.Serial] = $props['ro.serialno'] }
     if (-not $Session.BootedAt) { $Session.BootedAt = Get-Date }
     if (-not $Session.Name) {
@@ -2123,7 +2135,48 @@ function Complete-AdbJob($Job, [int]$TimeoutSeconds = 20, [switch]$OutputOnly) {
     $text.Trim()
 }
 
+function Start-AdbStep([string[]]$Arguments, $Done, $Context, [switch]$Finish) {
+    $job = $null
+    if (-not $script:AdbFailedSince -or $script:Exiting) {
+        try { $job = Start-AdbJob $Arguments } catch { Write-Log "adb $($Arguments -join ' ') failed: $($_.Exception.Message)" }
+    }
+    [void]$script:AdbSteps.Add(@{ Job = $job; Done = $Done; Context = $Context; Finish = [bool]$Finish })
+}
+
+function Update-AdbSteps {
+    foreach ($step in @($script:AdbSteps)) {
+        if (-not $script:AdbSteps.Contains($step)) { continue }
+        $output = ''
+        if ($step.Job) {
+            $output = Complete-AdbJob $step.Job 5 -OutputOnly
+            if ($null -eq $output) { continue }
+        }
+        $script:AdbSteps.Remove($step)
+        if ($step.Done) { Invoke-Safely { & $step.Done $output $step.Context } }
+    }
+}
+
+function Start-Disconnect([string]$Address, $Done, $Context) {
+    $script:Disconnecting[$Address] = $true
+    Start-AdbStep @('disconnect', $Address) {
+        param($Output, $Context)
+        $script:Disconnecting.Remove($Context.Address)
+        if ($script:DeviceJob) { $script:DeviceJob.Stale = $true }
+        if ($Context.Done) { & $Context.Done $Context.Context }
+    } @{ Address = $Address; Done = $Done; Context = $Context }
+}
+
+function Start-Connector($Session) {
+    if ($script:Sessions[$Session.Serial] -ne $Session -or $Session.Disconnected -or $Session.Connector) { return }
+    $Session.Connector = [System.Diagnostics.Process]::Start((New-HiddenStartInfo $script:Adb (ConvertTo-ArgumentString @('connect', $Session.Serial))))
+    $Session.ConnectorStartedAt = Get-Date
+}
+
 function Stop-AdbJobs {
+    foreach ($step in @($script:AdbSteps | Where-Object { -not $_.Finish })) {
+        $script:AdbSteps.Remove($step)
+        Stop-AdbJob $step.Job
+    }
     foreach ($job in @(@($script:Connects) + @($script:Discovery) + @($script:DeviceJob) + @($script:PropJobs.Values))) { Stop-AdbJob $job }
     $script:Connects.Clear()
     $script:Discovery = $null
@@ -2173,7 +2226,7 @@ function Update-Connects($Devices) {
         $script:ConnectAttempts[$job.Address] = @{ At = Get-Date; Failures = $failures }
         if ($hardware -and $usb -contains $hardware) {
             Write-Log "$($job.Address) is a device already connected over USB; disconnecting the Wi-Fi connection."
-            [void](Invoke-Adb @('disconnect', $job.Address) 5000)
+            Start-Disconnect $job.Address
             $Devices.Remove($job.Address)
             Remove-KnownWifi $job.Address
             $script:DiscoveryRetry[$job.Address] = (Get-Date).AddMinutes(10)
@@ -2298,12 +2351,12 @@ function Connect-Found([string]$Address, [string]$Source, $Devices, [datetime]$N
     $script:ConnectAttempts[$Address] = @{ At = $Now; Failures = $(if ($attempt) { $attempt.Failures } else { 0 }) }
     if ($state) {
         Write-Log "Wi-Fi device $Address is offline ($Source); reconnecting."
-        [void](Invoke-Adb @('disconnect', $Address) 5000)
+        Start-Disconnect $Address { param($Address) Start-Connect $Address $false } $Address
         $Devices.Remove($Address)
     } else {
         Write-Log "Found Wi-Fi device $Address ($Source); connecting."
+        Start-Connect $Address $false
     }
-    Start-Connect $Address $false
 }
 
 function Get-ProbeHosts {
@@ -2446,6 +2499,7 @@ function Invoke-Tick {
 
     $now = Get-Date
     $devices = Get-MonitoredDevices
+    foreach ($address in @($script:Disconnecting.Keys)) { $devices.Remove($address) }
     $script:RemovedSerials.Clear()
     Update-Connects $devices
     Update-KnownWifi $devices
@@ -2506,9 +2560,10 @@ function Invoke-Tick {
             $session.NextConnect = $now.AddSeconds(5)
         }
         if (($state -ne 'device' -or $session.DropSince) -and -not $session.Connector -and $deviceSerial -match '^[^\s:]+:\d+$' -and $now -ge $session.NextConnect) {
-            if ($state -eq 'offline') { [void](Invoke-Adb @('disconnect', $deviceSerial) 5000) }
-            $session.Connector = [System.Diagnostics.Process]::Start((New-HiddenStartInfo $script:Adb (ConvertTo-ArgumentString @('connect', $deviceSerial))))
-            $session.ConnectorStartedAt = Get-Date
+            if ($state -eq 'offline') {
+                $session.NextConnect = $now.AddSeconds(10)
+                Start-Disconnect $deviceSerial { param($Session) Start-Connector $Session } $session
+            } else { Start-Connector $session }
         }
         if ($script:Standby.ContainsKey($deviceSerial)) {
             if (-not $session.Name -and $state -eq 'device') { [void](Test-DeviceReady $session $devices) }
@@ -5391,31 +5446,40 @@ namespace ScrcpyMonitor {
 '@
 }
 
-function Get-DeviceLogName($Session) {
-    $name = $Session.Name
-    if (-not $name -and $Session.LastState -eq 'device') { $name = Get-DeviceProp $Session.Serial 'ro.product.model' }
-    $safe = ConvertTo-SafeName $name
-    if ($safe) { $safe } else { $Session.SafeSerial }
-}
-
-function Get-DeviceHardwareSerial($Session) {
-    $id = $Session.Serial
-    if ((Get-ConnectionType $id) -eq 'Wi-Fi') {
-        $id = $script:WifiSerials[$Session.Serial]
-        if (-not $id -and $Session.LastState -eq 'device') {
-            $id = Get-DeviceProp $Session.Serial 'ro.serialno'
-            if ($id) { $script:WifiSerials[$Session.Serial] = $id }
+function Start-DeviceLog($Session) {
+    if ($Session.LogCapture -or $Session.LogStart -or $Session.UserClosed -or $script:Standby.ContainsKey($Session.Serial)) { return }
+    $hardware = if ((Get-ConnectionType $Session.Serial) -eq 'Wi-Fi') { $script:WifiSerials[$Session.Serial] } else { $Session.Serial }
+    $context = @{ Session = $Session; Name = $Session.Name; Hardware = $hardware; Pending = 0 }
+    if ($Session.LastState -eq 'device') {
+        if (-not $context.Name) {
+            $context.Pending++
+            Start-AdbStep @('-s', $Session.Serial, 'shell', 'getprop', 'ro.product.model') { param($Output, $Context) $Context.Name = $Output; Complete-LogStart $Context } $context
+        }
+        if (-not $context.Hardware) {
+            $context.Pending++
+            Start-AdbStep @('-s', $Session.Serial, 'shell', 'getprop', 'ro.serialno') { param($Output, $Context) $Context.Hardware = $Output; Complete-LogStart $Context } $context
         }
     }
-    $safe = ConvertTo-SafeName $id
-    if ($safe) { $safe } else { $Session.SafeSerial }
+    if ($context.Pending) { $Session.LogStart = $context } else { New-DeviceLog $context }
 }
 
-function Start-DeviceLog($Session) {
-    if ($Session.LogCapture -or $Session.UserClosed -or $script:Standby.ContainsKey($Session.Serial)) { return }
+function Complete-LogStart($Context) {
+    $Context.Pending--
+    $session = $Context.Session
+    if ($Context.Pending -or -not [object]::ReferenceEquals($session.LogStart, $Context)) { return }
+    $session.LogStart = $null
+    if ($Context.Hardware -and (Get-ConnectionType $session.Serial) -eq 'Wi-Fi') { $script:WifiSerials[$session.Serial] = $Context.Hardware }
+    if ($session.LogCapture -or $session.UserClosed -or $script:Standby.ContainsKey($session.Serial)) { return }
+    New-DeviceLog $Context
+}
+
+function New-DeviceLog($Context) {
+    $Session = $Context.Session
     Initialize-LogcatCapture
-    $deviceName = Get-DeviceLogName $Session
-    $hardwareSerial = Get-DeviceHardwareSerial $Session
+    $deviceName = ConvertTo-SafeName $Context.Name
+    if (-not $deviceName) { $deviceName = $Session.SafeSerial }
+    $hardwareSerial = ConvertTo-SafeName $Context.Hardware
+    if (-not $hardwareSerial) { $hardwareSerial = $Session.SafeSerial }
     $folder = Join-Path $script:DeviceLogDir $deviceName
     $stem = 'logs_{0}_{1}_{2:yyyyMMdd_HHmmss}' -f $deviceName, $hardwareSerial, (Get-Date)
     $path = Join-Path $folder "$stem.txt"
@@ -5452,6 +5516,7 @@ function Complete-DeviceLogs($Captures, [switch]$Quiet) {
 }
 
 function Stop-DeviceLog($Sessions, [switch]$Quiet) {
+    foreach ($session in @($Sessions | Where-Object { $_ })) { $session.LogStart = $null }
     $captures = @(foreach ($session in @($Sessions | Where-Object { $_ -and $_.LogCapture })) {
         $session.LogCapture
         $session.LogCapture = $null
@@ -5460,6 +5525,7 @@ function Stop-DeviceLog($Sessions, [switch]$Quiet) {
 }
 
 function Stop-AllDeviceLogs {
+    foreach ($session in @($script:Sessions.Values)) { $session.LogStart = $null }
     $captures = @($script:Sessions.Values | Where-Object { $_.LogCapture } | ForEach-Object { $_.LogCapture; $_.LogCapture = $null }) + @($script:LogHandovers.Values | ForEach-Object { $_.Capture })
     $script:LogHandovers.Clear()
     Complete-DeviceLogs $captures -Quiet
@@ -5470,6 +5536,7 @@ function Stop-AllLogs($Serials) {
     $keys = @($script:LogHandovers.Keys | Where-Object { -not $Serials.Count -or $Serials -contains $_ })
     $captures = @($keys | ForEach-Object { $script:LogHandovers[$_].Capture })
     foreach ($key in $keys) { $script:LogHandovers.Remove($key) }
+    foreach ($session in @($script:Sessions.Values | Where-Object { -not $Serials.Count -or $Serials -contains $_.Serial })) { $session.LogStart = $null }
     $captures += @($script:Sessions.Values | Where-Object { $_.LogCapture -and (-not $Serials.Count -or $Serials -contains $_.Serial) } | ForEach-Object { $_.LogCapture; $_.LogCapture = $null })
     Complete-DeviceLogs $captures
 }
@@ -5594,7 +5661,7 @@ function Open-DeviceLog($Sessions) {
 
 function Switch-DeviceLog($Sessions) {
     $open = @($Sessions | Where-Object { $_ -and -not $_.UserClosed -and -not $script:Standby.ContainsKey($_.Serial) })
-    $toStart = @($open | Where-Object { -not $_.LogCapture })
+    $toStart = @($open | Where-Object { -not $_.LogCapture -and -not $_.LogStart })
     if ($toStart.Count) { foreach ($session in $toStart) { Start-DeviceLog $session } }
     else { Stop-DeviceLog $open }
 }
@@ -5627,6 +5694,10 @@ function Stop-Monitor {
         Invoke-Safely { Update-CombineHandovers -All }
         foreach ($session in @($script:Sessions.Values | Where-Object { $_.PendingAction })) {
             Invoke-Safely { Invoke-PendingAction $session }
+        }
+        while ($script:AdbSteps.Count) {
+            Invoke-Safely { Update-AdbSteps }
+            if ($script:AdbSteps.Count) { Start-Sleep -Milliseconds 50 }
         }
         foreach ($session in @($script:Sessions.Values)) {
             Invoke-Safely {
@@ -5699,6 +5770,7 @@ function Open-Window([string[]]$Serials) {
         if ($session.Disconnected) {
             $session.Disconnected = $false
             $session.PendingAction = $null
+            $session.Action = $null
             $session.MovedTo = $null
             $session.GoneSince = $null
             $session.MissingSince = $null
@@ -5742,6 +5814,7 @@ function Close-Session($Session, [string]$Action) {
     $Session.Disconnected = $true
     $Session.UserClosed = $true
     $Session.PendingAction = $Action
+    $Session.Action = $null
     Stop-Recording $Session
     if (-not $Session.MovedTo) { Stop-DeviceLog @($Session) }
     Stop-PowerWatch $Session
@@ -5803,31 +5876,55 @@ function Update-UsbPriority($Devices) {
     }
 }
 
+function Test-ActionCurrent($Context) {
+    [object]::ReferenceEquals($Context.Session.Action, $Context)
+}
+
 function Invoke-PendingAction($Session) {
     $action = $Session.PendingAction
     $Session.PendingAction = $null
+    $context = @{ Session = $Session }
+    $Session.Action = $context
     $deviceSerial = $Session.Serial
     switch ($action) {
         'disconnect' {
-            Write-Log "[$deviceSerial] adb disconnect: $((Invoke-Adb @('disconnect', $deviceSerial) 5000).Trim())"
+            Start-AdbStep @('disconnect', $deviceSerial) {
+                param($Output, $Context)
+                Write-Log "[$($Context.Session.Serial)] adb disconnect: $Output"
+                if (Test-ActionCurrent $Context) { $Context.Session.Action = $null }
+            } $context -Finish
         }
         'usb' {
-            $output = (Invoke-Adb @('-s', $deviceSerial, 'usb') 5000).Trim()
-            Write-Log "[$deviceSerial] adb usb: $output"
-            if ($output -notmatch 'restarting in USB mode') { Undo-Move $Session "adb usb failed ($output)"; return }
-            [void](Invoke-Adb @('disconnect', $deviceSerial) 5000)
-            Remove-KnownWifi $deviceSerial
-            $script:ClosedSerials.Remove($Session.MoveAddress)
-            $usbSession = $script:Sessions[$Session.MoveAddress]
-            if ($usbSession -and $usbSession.UserClosed) { Open-Window @($usbSession.Serial) }
-            $Session.MoveDeadline = (Get-Date).AddSeconds(30)
+            Start-AdbStep @('-s', $deviceSerial, 'usb') {
+                param($Output, $Context)
+                $session = $Context.Session
+                Write-Log "[$($session.Serial)] adb usb: $Output"
+                if (-not (Test-ActionCurrent $Context)) { return }
+                if ($Output -notmatch 'restarting in USB mode') { Undo-Move $session "adb usb failed ($Output)"; return }
+                Start-AdbStep @('disconnect', $session.Serial) {
+                    param($Output, $Context)
+                    if (-not (Test-ActionCurrent $Context)) { return }
+                    $session = $Context.Session
+                    Remove-KnownWifi $session.Serial
+                    $script:ClosedSerials.Remove($session.MoveAddress)
+                    $usbSession = $script:Sessions[$session.MoveAddress]
+                    if ($usbSession -and $usbSession.UserClosed) { Open-Window @($usbSession.Serial) }
+                    $session.MoveDeadline = (Get-Date).AddSeconds(30)
+                    $session.Action = $null
+                } $Context -Finish
+            } $context -Finish
         }
         'tcpip' {
-            $output = (Invoke-Adb @('-s', $deviceSerial, 'tcpip', '5555') 5000).Trim()
-            Write-Log "[$deviceSerial] adb tcpip 5555: $output"
-            if ($output -notmatch 'restarting in TCP mode') { Undo-Move $Session "adb tcpip failed ($output)"; return }
-            $script:DelayedConnects[$Session.MoveAddress] = (Get-Date).AddSeconds(3)
-            $Session.MoveDeadline = (Get-Date).AddSeconds(30)
+            Start-AdbStep @('-s', $deviceSerial, 'tcpip', '5555') {
+                param($Output, $Context)
+                $session = $Context.Session
+                Write-Log "[$($session.Serial)] adb tcpip 5555: $Output"
+                if (-not (Test-ActionCurrent $Context)) { return }
+                if ($Output -notmatch 'restarting in TCP mode') { Undo-Move $session "adb tcpip failed ($Output)"; return }
+                $script:DelayedConnects[$session.MoveAddress] = (Get-Date).AddSeconds(3)
+                $session.MoveDeadline = (Get-Date).AddSeconds(30)
+                $session.Action = $null
+            } $context -Finish
         }
     }
 }
@@ -5933,7 +6030,7 @@ function Test-DeviceGone($Session, [datetime]$Now) {
 }
 
 function Update-Moves($Devices) {
-    foreach ($session in @($script:Sessions.Values | Where-Object { $_.MovedTo -and -not $_.PendingAction })) {
+    foreach ($session in @($script:Sessions.Values | Where-Object { $_.MovedTo -and -not $_.PendingAction -and -not $_.Action })) {
         $target = $session.MoveAddress
         if ($Devices[$target] -eq 'device') {
             Write-Log "[$($session.Serial)] Switched to $($session.MovedTo) ($target)."
@@ -5957,7 +6054,7 @@ function Undo-Move($Session, [string]$Reason) {
         $script:DelayedConnects.Remove($target)
         $wifi = $script:Sessions[$target]
         if ($wifi) { Remove-Session $wifi }
-        [void](Invoke-Adb @('disconnect', $target) 5000)
+        Start-Disconnect $target
     }
     Open-Window @($Session.Serial)
     Show-Notification "Could not switch $($Session.Title) to ${to}: $Reason. Restored the $($Session.Connection) connection." 'Warning'
@@ -5976,10 +6073,10 @@ function Test-MovedAway([string]$DeviceSerial, $Devices) {
     $false
 }
 
-function Get-WifiAddress([string]$DeviceSerial) {
+function Get-WifiAddress([string]$Text) {
     $interface = ''
     $candidates = @()
-    foreach ($line in ((Invoke-Adb @('-s', $DeviceSerial, 'shell', 'ip', '-f', 'inet', 'addr', 'show') 5000) -split "`r?`n")) {
+    foreach ($line in ($Text -split "`r?`n")) {
         if ($line -match '^\d+:\s+([^:@\s]+)') { $interface = $Matches[1]; continue }
         if ($line -notmatch '^\s+inet (\d+\.\d+\.\d+\.\d+)/') { continue }
         $ip = $Matches[1]
@@ -5993,30 +6090,51 @@ function Get-WifiAddress([string]$DeviceSerial) {
 function Switch-Connection([string[]]$Serials) {
     $sessions = @($Serials | ForEach-Object { $script:Sessions[$_] } | Where-Object { $_ -and -not $_.Disconnected -and $_.LastState -eq 'device' -and $_.Connection -in @('Wi-Fi', 'USB') })
     $kinds = @($sessions | ForEach-Object { $_.Connection } | Select-Object -Unique)
-    if ($kinds.Count -ne 1) { return }
-    $target = if ($kinds[0] -eq 'Wi-Fi') { 'USB' } else { 'Wi-Fi' }
-    $usbSerials = @{}
-    $addresses = @{}
-    $devices = Get-AdbDevices
-    foreach ($session in @($sessions)) {
-        if ($target -eq 'USB') {
-            $usbSerial = Get-DeviceProp $session.Serial 'ro.serialno'
-            if ($usbSerial -and $devices[$usbSerial] -eq 'device') { $usbSerials[$session.Serial] = $usbSerial; continue }
-            [void](Show-Message "$($session.Title) is not connected over USB. Plug in its USB cable (and allow USB debugging) first, then try again." 'OK' 'Warning')
-            $sessions = @($sessions | Where-Object { $_ -ne $session })
-            continue
-        }
-        $ip = Get-WifiAddress $session.Serial
-        if ($ip) { $addresses[$session.Serial] = "${ip}:5555"; continue }
-        [void](Show-Message "$($session.Title) is not connected to a Wi-Fi network. Connect it to the same network as this PC and try again." 'OK' 'Warning')
-        $sessions = @($sessions | Where-Object { $_ -ne $session })
+    if ($kinds.Count -ne 1 -or $script:Switching) { return }
+    $context = @{ Sessions = $sessions; Target = if ($kinds[0] -eq 'Wi-Fi') { 'USB' } else { 'Wi-Fi' }; Devices = @{}; Found = @{}; Next = 0 }
+    $script:Switching = $true
+    Start-AdbStep @('devices') {
+        param($Output, $Context)
+        $devices = Read-AdbDevices $Output
+        if ($devices) { $Context.Devices = $devices }
+        Invoke-SwitchStep $Context
+    } $context
+}
+
+function Invoke-SwitchStep($Context) {
+    if ($Context.Next -ge $Context.Sessions.Count) {
+        $script:Switching = $false
+        Complete-Switch $Context
+        return
     }
+    $arguments = if ($Context.Target -eq 'USB') { @('getprop', 'ro.serialno') } else { @('ip', '-f', 'inet', 'addr', 'show') }
+    Start-AdbStep (@('-s', $Context.Sessions[$Context.Next].Serial, 'shell') + $arguments) {
+        param($Output, $Context)
+        $session = $Context.Sessions[$Context.Next]
+        $Context.Next++
+        try {
+            if ($Context.Target -eq 'USB') {
+                if ($Output -and $Context.Devices[$Output] -eq 'device') { $Context.Found[$session.Serial] = $Output }
+                else { [void](Show-Message "$($session.Title) is not connected over USB. Plug in its USB cable (and allow USB debugging) first, then try again." 'OK' 'Warning') }
+            } else {
+                $ip = Get-WifiAddress $Output
+                if ($ip) { $Context.Found[$session.Serial] = "${ip}:5555" }
+                else { [void](Show-Message "$($session.Title) is not connected to a Wi-Fi network. Connect it to the same network as this PC and try again." 'OK' 'Warning') }
+            }
+        } finally { Invoke-SwitchStep $Context }
+    } $Context
+}
+
+function Complete-Switch($Context) {
+    $target = $Context.Target
+    $devices = $Context.Devices
+    $sessions = @($Context.Sessions | Where-Object { $Context.Found.ContainsKey($_.Serial) -and $script:Sessions[$_.Serial] -eq $_ -and -not $_.Disconnected })
     if (-not $sessions.Count) { return }
     if (-not (Confirm-StopRecording $sessions "Switch to $target")) { return }
     foreach ($session in $sessions) {
         $session.MovedTo = $target
         if ($target -eq 'USB') {
-            $usbSerial = $usbSerials[$session.Serial]
+            $usbSerial = $Context.Found[$session.Serial]
             $session.MoveAddress = $usbSerial
             $script:MovedUsb.Remove($usbSerial)
             if ($Serial.Count -and $Serial -notcontains $usbSerial) { $script:Serial = @($Serial) + $usbSerial }
@@ -6032,7 +6150,7 @@ function Switch-Connection([string[]]$Serials) {
                 $session.MoveDeadline = (Get-Date).AddSeconds(30)
                 continue
             }
-            $session.MoveAddress = $addresses[$session.Serial]
+            $session.MoveAddress = $Context.Found[$session.Serial]
             Write-Log "[$($session.Serial)] Switching to Wi-Fi ($($session.MoveAddress))."
             Close-Session $session 'tcpip'
         }
@@ -8538,6 +8656,7 @@ $script:FastTimer.add_Tick({
     Invoke-Safely { Complete-VersionScan }
     Invoke-Safely { Start-VersionScan }
     Invoke-Safely { Update-UpdaterState }
+    Invoke-Safely { Update-AdbSteps }
     Invoke-Safely { Show-ConnectFailures }
     $script:FastTimerTicks++
     if ($script:FastTimerTicks % 3 -eq 0) { Invoke-Safely { Update-Panel } } else { Invoke-Safely { Update-PanelClocks } }

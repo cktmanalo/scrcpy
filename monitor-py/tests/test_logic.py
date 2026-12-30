@@ -96,19 +96,19 @@ class ConnectionRetryTest(unittest.TestCase):
 
     def test_failed_adb_keeps_last_devices_for_30_seconds(self):
         self.output += self.ADDRESS + '\tdevice\n'
-        self.assertEqual({self.ADDRESS: 'device'}, self.engine.get_monitored_devices())
+        self.assertEqual({self.ADDRESS: 'device'}, self.engine.get_monitored_devices(self.output))
         self.output = 'error: cannot connect to daemon'
-        self.assertEqual({self.ADDRESS: 'device'}, self.engine.get_monitored_devices())
+        self.assertEqual({self.ADDRESS: 'device'}, self.engine.get_monitored_devices(self.output))
         self.engine.adb_failed_since -= timedelta(seconds=31)
-        self.assertEqual({}, self.engine.get_monitored_devices())
+        self.assertEqual({}, self.engine.get_monitored_devices(self.output))
 
     def test_dropped_device_is_held_only_while_its_window_is_open(self):
         session = self.mirrored()
-        self.assertEqual({self.ADDRESS: 'device'}, self.engine.get_monitored_devices())
+        self.assertEqual({self.ADDRESS: 'device'}, self.engine.get_monitored_devices(self.output))
         session.drop_since -= timedelta(seconds=31)
-        self.assertEqual({}, self.engine.get_monitored_devices())
+        self.assertEqual({}, self.engine.get_monitored_devices(self.output))
         self.output += self.ADDRESS + '\tdevice\n'
-        self.engine.get_monitored_devices()
+        self.engine.get_monitored_devices(self.output)
         self.assertIsNone(session.drop_since)
 
     def test_real_loss_is_not_held(self):
@@ -116,7 +116,7 @@ class ConnectionRetryTest(unittest.TestCase):
                        {'disconnected': True}, {'powering_off': True}, {'last_state': 'missing'}):
             with self.subTest(values):
                 self.mirrored(**values)
-                self.assertEqual({}, self.engine.get_monitored_devices())
+                self.assertEqual({}, self.engine.get_monitored_devices(self.output))
 
     def test_reconnect_after_disconnect_during_hold_starts_fresh(self):
         old = datetime.now() - timedelta(seconds=40)
@@ -135,6 +135,79 @@ class ConnectionRetryTest(unittest.TestCase):
             self.assertEqual(4, len(self.engine.connects))
             self.engine.connect_found('10.0.0.9:5555', 'port scan', {}, now)
             self.assertEqual('10.0.0.9:5555', self.engine.connects[-1].address)
+
+    def hang(self):
+        jobs = []
+        def start_job(args, timeout, done, *rest):
+            jobs.append((args[1:], done))
+            return SimpleNamespace(wait=lambda seconds: 'restarting in TCP mode port: 5555')
+        patcher = mock.patch.object(self.engine, 'start_job', start_job)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return jobs
+
+    def test_hung_device_is_read_in_the_background(self):
+        jobs = self.hang()
+        self.assertIsNone(self.engine.read_props(self.ADDRESS, ['ro.serialno']))
+        self.assertIsNone(self.engine.read_props(self.ADDRESS, ['ro.serialno']))
+        self.assertEqual(1, len(jobs))
+        jobs[0][1]('')
+        self.assertEqual([''], self.engine.read_props(self.ADDRESS, ['ro.serialno']))
+
+    def test_starting_device_is_not_asked_again_before_the_next_poll(self):
+        jobs = self.hang()
+        session = self.mirrored(name='P630')
+        devices = {self.ADDRESS: 'device'}
+        self.engine.test_device_ready(session, devices)
+        jobs[0][1]('')
+        for _ in range(3):
+            self.assertFalse(self.engine.test_device_ready(session, devices))
+        self.assertEqual(1, len(jobs))
+        session.next_ready_check = 0
+        self.engine.test_device_ready(session, devices)
+        jobs[1][1]('1')
+        self.assertTrue(self.engine.test_device_ready(session, devices))
+
+    def test_wifi_and_usb_stay_apart_only_after_the_serial_is_known(self):
+        jobs = self.hang()
+        self.mirrored()
+        self.engine.sessions['USB1'] = self.module.Session('USB1', 27210, None, None, False)
+        devices = {self.ADDRESS: 'device', 'USB1': 'device'}
+        self.engine.update_usb_priority(devices)
+        self.assertTrue(self.engine.priority_pending)
+        jobs[0][1]('USB1')
+        self.engine.update_usb_priority(devices)
+        self.assertFalse(self.engine.priority_pending)
+        self.assertEqual({self.ADDRESS: 'USB1'}, self.engine.standby)
+
+    def test_move_waits_for_its_running_command(self):
+        jobs = self.hang()
+        session = self.mirrored(pending_action='tcpip', moved_to='Wi-Fi', move_address='10.0.0.7:5555')
+        self.engine.invoke_pending_action(session)
+        with mock.patch.object(self.engine, 'undo_move') as undo:
+            self.engine.update_moves({})
+            undo.assert_not_called()
+            jobs[0][1]('restarting in TCP mode port: 5555')
+            self.assertFalse(session.acting)
+            self.assertGreater(session.move_deadline, datetime.now() + timedelta(seconds=20))
+
+    def test_reopened_window_cancels_its_running_command(self):
+        jobs = self.hang()
+        session = self.mirrored(pending_action='tcpip', moved_to='Wi-Fi', move_address='10.0.0.7:5555',
+                                disconnected=True, user_closed=True)
+        self.engine.invoke_pending_action(session)
+        self.engine.open_window([self.ADDRESS])
+        jobs[0][1]('restarting in TCP mode port: 5555')
+        self.assertEqual({}, self.engine.delayed_connects)
+
+    def test_exit_finishes_a_running_command(self):
+        self.hang()
+        session = self.mirrored(pending_action='tcpip', moved_to='Wi-Fi', move_address='10.0.0.7:5555')
+        self.engine.invoke_pending_action(session)
+        self.engine.exiting = True
+        self.engine.finish_action(session)
+        self.assertFalse(session.acting)
+        self.assertIn('10.0.0.7:5555', self.engine.delayed_connects)
 
     def test_connect_delay(self):
         self.assertEqual(15, logic.connect_delay(20, True, 'remembered'))
@@ -1130,7 +1203,7 @@ class SessionEndTest(unittest.TestCase):
         engine.finished = threading.Event()
         engine.tools = SimpleNamespace(ffprobe='ffprobe')
         engine.publish = lambda: None
-        for name in ('stop_adb_jobs', 'stop_all_device_logs', 'stop_combines', 'stop_labels'):
+        for name in ('stop_adb_jobs', 'stop_all_device_logs', 'stop_jobs', 'stop_combines', 'stop_labels'):
             setattr(engine, name, lambda name=name: calls.append(name))
         for name in ('update_stops', 'update_merges', 'update_combines', 'update_combine_handovers'):
             setattr(engine, name, lambda value, name=name: calls.append((name, value)))
@@ -1142,8 +1215,8 @@ class SessionEndTest(unittest.TestCase):
     def test_session_end_saves_without_long_waits(self):
         engine, calls = self.stop(True)
         self.assertEqual(calls, ['stop_adb_jobs', 'stop_all_device_logs', ('update_stops', 20),
-                                 ('update_combine_handovers', True), ('update_merges', 30), 'stop_combines',
-                                 'stop_labels'])
+                                 ('update_combine_handovers', True), 'stop_jobs', ('update_merges', 30),
+                                 'stop_combines', 'stop_labels'])
         with tempfile.NamedTemporaryFile(delete=False) as video:
             video.write(b'x' * 2048)
         try:
